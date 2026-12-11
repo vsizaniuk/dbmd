@@ -1,6 +1,16 @@
 from oracledb import Connection
 
-from dbmd.ora.exporter.sql import ExporterSQL
+from dbmd.ora.exporter.sql import ExporterSQL, clob_as_str, replace_bad_bytes
+
+
+# Triggers in scope: owned by :schema, or on a table of :schema (owned by another schema).
+# Module level, not in the Enum: there it would become a member.
+_IN_SCOPE = '''
+       (select tr.owner, tr.trigger_name
+          from all_triggers tr
+         where :schema = any(tr.owner, tr.table_owner)
+           and (:name is null or tr.trigger_name = :name))
+'''
 
 
 class TriggersSQL(ExporterSQL):
@@ -34,101 +44,75 @@ class TriggersSQL(ExporterSQL):
               tr.status
     '''
 
-    select_triggers_definitions = '''
-    with definitions as (
-         select x.name, 
-                json_arrayagg(x.signature order by x.line returning clob) as signature,
-                json_arrayagg(x.text order by x.line returning clob) as definition
-           from (select t.name,
-                        t.line,
-                        case
-                          when t.line < min(case
-                                              when regexp_like(t.TEXT, '(^|[^[:alpha:]])(declare|begin)([^[:alpha:]]|$)', 'i') then
-                                               t.line
-                                            end) over(partition by t.name) then
-                           t.text
-                        end as signature,
-                        t.text
-                   from all_source t
-                           
-                  where t.type = 'TRIGGER'
-                    and t.owner = :schema
-                    and (:name is null or t.name = :name)
-                    and not exists (
-                            select 1
-                              from all_source s
-                             where s.owner = t.owner
-                               and s.name  = t.name
-                               and s.type  = t.type
-                               and asciistr(s.text) != s.text
-                        )
-                  ) x
-        group by x.name), 
-       trigger_list as (
-           select tr.owner, tr.trigger_name
-             from all_triggers tr
-            where :schema = any(tr.owner, tr.table_owner)
-              and (:name is null or tr.trigger_name = :name)
-            group by tr.owner, tr.trigger_name
-        )
-              
-    select t.owner, 
-           t.trigger_name,
-           case when d.signature is null then 
-             (
-                select json_arrayagg(x.signature order by x.line returning clob) as signature 
-                  from (select i.name,
-                               i.line,
-                               case
-                                 when i.LINE < min(case
-                                                     when regexp_like(i.TEXT, '(^|[^[:alpha:]])(declare|begin)([^[:alpha:]]|$)', 'i') then
-                                                      i.LINE
-                                                   end) over(partition by i.name) then
-                                  i.TEXT
-                               end as signature
-                          from all_source i
-                         where i.type = 'TRIGGER' 
-                           and i.owner = t.owner 
-                           and i.name = t.trigger_name
-                  ) x
-             ) else d.signature end as signature,
-          case when d.definition is null then 
-             (
-                select json_arrayagg(x.definition order by x.line returning clob) as definition 
-                  from (select i.name,
-                               i.line,
-                               case
-                                 when i.LINE < min(case
-                                                     when regexp_like(i.TEXT, '(^|[^[:alpha:]])(declare|begin)([^[:alpha:]]|$)', 'i') then
-                                                      i.LINE
-                                                   end) over(partition by i.name) then
-                                  i.TEXT
-                               end as definition
-                          from all_source i
-                         where i.type = 'TRIGGER' 
-                           and i.owner = t.owner 
-                           and i.name = t.trigger_name
-                  ) x
-             ) else d.definition end as definition
-           
-      from trigger_list t
-      left join definitions d
-        on t.trigger_name = d.name 
-       and t.owner = :schema
+    # Can raise ORA-40474 on invalid UTF-8: fetch_sources then falls back to one object at a time.
+    # The signature is parsed in Python (TriggersExporter.parse_signature).
+    select_triggers_sources = f'''
+    select t.owner, t.name,
+           json_arrayagg(t.text order by t.line returning clob) as definition
+      from all_source t
+      join {_IN_SCOPE} tr
+        on t.owner = tr.owner
+       and t.name = tr.trigger_name
+     where t.type = 'TRIGGER'
+       and (:owner is null or t.owner = :owner)
+     group by t.owner, t.name
+    '''
+
+    select_triggers_source_keys = f'''
+    select distinct t.owner, t.name
+      from all_source t
+      join {_IN_SCOPE} tr
+        on t.owner = tr.owner
+       and t.name = tr.trigger_name
+     where t.type = 'TRIGGER'
+    '''
+
+    # Recovery path: plain text, no functions on it in Oracle (json_arrayagg, regexp_like, ...
+    # can raise on invalid bytes); bad bytes are replaced on the client (replace_bad_bytes).
+    select_triggers_source_lines = '''
+    select t.text
+      from all_source t
+     where t.owner = :owner
+       and t.name = :name
+       and t.type = 'TRIGGER'
+     order by t.line
     '''
 
 
 def get_triggers(conn: Connection, schema: str, name: str | None = None):
+    """CLOBs already read into str: the connection goes back to the pool right after."""
 
     with conn.cursor() as cur:
+        cur.outputtypehandler = clob_as_str
         TriggersSQL.select_triggers.execute(cur, {'schema': schema, 'name': name})
 
         return cur.fetchall()
 
 
-def get_triggers_definitions(conn: Connection, schema: str, name: str | None = None):
+def get_triggers_sources(conn: Connection, schema: str, name: str | None = None, owner: str | None = None):
+    """[(owner, name, definition_json)], CLOBs already read into str."""
 
     with conn.cursor() as cur:
-        TriggersSQL.select_triggers_definitions.execute(cur, {'schema': schema, 'name': name})
+        cur.outputtypehandler = clob_as_str
+        TriggersSQL.select_triggers_sources.execute(cur, {'schema': schema, 'name': name, 'owner': owner})
 
         return cur.fetchall()
+
+
+def get_triggers_source_keys(conn: Connection, schema: str, name: str | None = None):
+    """[(owner, name)] of triggers in scope that have source."""
+
+    with conn.cursor() as cur:
+        TriggersSQL.select_triggers_source_keys.execute(cur, {'schema': schema, 'name': name})
+
+        return cur.fetchall()
+
+
+def get_triggers_source_lines(conn: Connection, owner: str, name: str):
+    """Source lines of one trigger, undecodable bytes replaced by U+FFFD."""
+
+    with conn.cursor() as cur:
+        cur.outputtypehandler = replace_bad_bytes
+        TriggersSQL.select_triggers_source_lines.execute(cur, {'owner': owner, 'name': name})
+
+        return [text for (text,) in cur.fetchall()]

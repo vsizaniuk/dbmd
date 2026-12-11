@@ -107,7 +107,8 @@ class Exporter(ABC):
         2. On an encoding error: names lists the objects (without touching source text),
            and single fetches each one, so a bad object can't take the rest down.
         3. If single fails too: recover re-reads that object with undecodable bytes replaced by U+FFFD
-           (None when it finds no source lines, e.g. the object was dropped meanwhile).
+           (None when it finds no source lines, e.g. the object was dropped meanwhile:
+           left out of the result, and the exporter warns about it via warn_no_source).
         4. If recover fails too: placeholder(error) stands in for the source.
         Every degraded object is logged as a warning naming schema, type and name.
         Errors not related to encoding are raised as is.
@@ -135,8 +136,9 @@ class Exporter(ABC):
             try:
                 source = await self.run_query(recover, name)
                 if source is None:
-                    logger.warning(f'{self.schema} {object_type} {name}: source not exported, '
-                                   f'no source lines on retry (object dropped meanwhile?): {error}')
+                    # the WARNING comes from the exporter (warn_no_source); keep the error context here
+                    logger.info(f'{self.schema} {object_type} {name}: no source lines on retry '
+                                f'after an encoding error: {error}')
                 else:
                     result[name] = source
                     logger.warning(f'{self.schema} {object_type} {name}: source has undecodable bytes, '
@@ -148,6 +150,18 @@ class Exporter(ABC):
                 logger.warning(f'{self.schema} {object_type} {name}: source not exported, encoding error: {e}')
 
         return result
+
+    def warn_no_source(self, object_type: str, name: str, detail: str):
+        """An object in scope without source is still exported (metadata only), never silently."""
+        logger.warning(f'{self.schema} {object_type} {name}: no source, {detail}')
+
+    @staticmethod
+    def lines_before_first(lines: list[str], is_end: Callable[[str], bool]) -> str:
+        """Lines before the first one where is_end(line) holds, or '' if none does (signature parsing)."""
+        for i, line in enumerate(lines):
+            if is_end(line):
+                return ''.join(lines[:i])
+        return ''
 
     SOURCE_PLACEHOLDER = '-- Source not exported: encoding error.'
 

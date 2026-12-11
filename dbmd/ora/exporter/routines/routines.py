@@ -23,17 +23,15 @@ class RoutinesExporter(Exporter):
     def __init__(self, schema: str = None, subdir: str = 'routines'):
         super().__init__(schema, subdir)
 
-    @staticmethod
-    def parse_signature(lines: list[str]) -> str:
+    @classmethod
+    def parse_signature(cls, lines: list[str]) -> str:
         """Lines before the first line with IS / AS outside a comment, or '' if there is none.
 
         Same rule as the regexp that used to run in SQL, quirks included (no word boundary,
         comment check is case-sensitive).
         """
-        for i, line in enumerate(lines):
-            if SIGNATURE_END.search(line) and not SIGNATURE_END_IN_COMMENT.search(line):
-                return ''.join(lines[:i])
-        return ''
+        return cls.lines_before_first(
+            lines, lambda line: bool(SIGNATURE_END.search(line)) and not SIGNATURE_END_IN_COMMENT.search(line))
 
     def build_source(self, lines: list[str]) -> RoutineSource:
         """No lines (object dropped meanwhile, null JSON): no definition, so no .sql file is written."""
@@ -88,5 +86,8 @@ class RoutinesExporter(Exporter):
                 routine = Procedure(**common_params)
             else:
                 continue
+
+            if source is None or source.definition is None:
+                self.warn_no_source('routine', routine_name, 'exported without definition (no rows in all_source: dropped meanwhile?)')
 
             yield routine, source.definition if source else None

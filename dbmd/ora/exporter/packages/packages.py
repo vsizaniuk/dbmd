@@ -13,6 +13,10 @@ class PackagesExporter(Exporter):
         super().__init__(schema, subdir)
 
 
+    @classmethod
+    def close_unit(cls, source: str) -> str:
+        return source if cls.is_source_placeholder(source) else source + '\n/\n'
+
     @staticmethod
     def source_key(name: str, o_type: str) -> str:
         return f'{name}~{o_type}'
@@ -86,14 +90,17 @@ class PackagesExporter(Exporter):
             spec_definition = sources.get(self.source_key(package_name, 'PACKAGE'))
             body_definition = sources.get(self.source_key(package_name, 'PACKAGE BODY'), '')
 
+            if not spec_definition:
+                self.warn_no_source('package', package_name, 'exported without definition (no spec rows in all_source: dropped meanwhile?)')
+            elif has_body and not body_definition:
+                self.warn_no_source('package body', package_name, 'spec exported without body (no body rows in all_source: dropped meanwhile?)')
+
             if spec_definition:
                 # each unit closed with '/', as in routines, so the file runs as a script;
-                # not after a placeholder: '/' after a comment re-runs the buffer (the spec) in SQL*Plus
-                definition = spec_definition + '\n/\n'
+                # not after a placeholder: '/' after a comment re-runs the buffer in SQL*Plus
+                definition = self.close_unit(spec_definition)
                 if body_definition:
-                    definition += body_definition
-                    if not self.is_source_placeholder(body_definition):
-                        definition += '\n/\n'
+                    definition += self.close_unit(body_definition)
             else:
                 definition = None
 
