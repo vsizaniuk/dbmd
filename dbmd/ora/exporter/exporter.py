@@ -1,12 +1,17 @@
+import asyncio
 import json
 import logging
 import os
 import aiofiles
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from typing import Any
+
+from oracledb import Connection
+
 from .serializers import MDBaseModel, Dependency, Parameter
-from .sql import connect, get_env_or_raise
+from .sql import connect, get_env_or_raise, is_encoding_error
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +71,87 @@ class Exporter(ABC):
                           type=p['type'],
                           mode=p['mode'],
                           default=p.get('default')) for p in params]
+
+    async def run_query(self, query_f: Callable[..., Any], *args) -> Any:
+        """Run query_f(conn, *args) in a worker thread on a pooled connection released right after.
+
+        After an encoding error the connection is dropped, not released: the fetch may have stopped
+        mid result set, and the next query must not inherit that state.
+        """
+
+        def run():
+            conn = self.pool.acquire()
+            try:
+                result = query_f(conn, *args)
+            except Exception as e:
+                if is_encoding_error(e):
+                    self.pool.drop(conn)
+                else:
+                    self.pool.release(conn)
+                raise
+            self.pool.release(conn)
+            return result
+
+        return await asyncio.to_thread(run)
+
+    async def fetch_sources(self,
+                            object_type: str,
+                            bulk: Callable[[Connection], dict[str, Any]],
+                            names: Callable[[Connection], list[str]],
+                            single: Callable[[Connection, str], Any],
+                            recover: Callable[[Connection, str], Any],
+                            placeholder: Callable[[str], Any]) -> dict[str, Any]:
+        """Fetch sources for all objects, degrading gracefully on encoding errors.
+
+        1. bulk: all objects in one query.
+        2. On an encoding error: names lists the objects (without touching source text),
+           and single fetches each one, so a bad object can't take the rest down.
+        3. If single fails too: recover re-reads that object with undecodable bytes replaced by U+FFFD
+           (None when it finds no source lines, e.g. the object was dropped meanwhile).
+        4. If recover fails too: placeholder(error) stands in for the source.
+        Every degraded object is logged as a warning naming schema, type and name.
+        Errors not related to encoding are raised as is.
+        """
+        try:
+            return await self.run_query(bulk)
+        except Exception as e:
+            if not is_encoding_error(e):
+                raise
+            logger.warning(f'{self.schema} {object_type}: bulk source fetch failed with an encoding error, '
+                           f'retrying one object at a time: {e}')
+
+        result = {}
+        for name in await self.run_query(names):
+            try:
+                source = await self.run_query(single, name)
+                if source is not None:
+                    result[name] = source
+                continue
+            except Exception as e:
+                if not is_encoding_error(e):
+                    raise
+                error = e
+
+            try:
+                source = await self.run_query(recover, name)
+                if source is None:
+                    logger.warning(f'{self.schema} {object_type} {name}: source not exported, '
+                                   f'no source lines on retry (object dropped meanwhile?): {error}')
+                else:
+                    result[name] = source
+                    logger.warning(f'{self.schema} {object_type} {name}: source has undecodable bytes, '
+                                   f'exported with them replaced by U+FFFD: {error}')
+            except Exception as e:
+                if not is_encoding_error(e):
+                    raise
+                result[name] = placeholder(str(e))
+                logger.warning(f'{self.schema} {object_type} {name}: source not exported, encoding error: {e}')
+
+        return result
+
+    @staticmethod
+    def source_placeholder(error: str) -> str:
+        return f'-- Source not exported: encoding error.\n-- {error}\n'
 
     @abstractmethod
     def gather_data(self) -> AsyncGenerator[tuple[MDBaseModel, str | None]]:

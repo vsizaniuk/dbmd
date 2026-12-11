@@ -9,6 +9,35 @@ class ExporterSQL(Enum):
         cursor.execute(self.value, parameters)
 
 
+# ORA-40474: invalid UTF-8 byte sequence in JSON data (json_arrayagg over bad text)
+# ORA-29275: partial multibyte character
+ENCODING_ORA_CODES = {40474, 29275}
+
+
+def is_encoding_error(e: BaseException) -> bool:
+    if isinstance(e, UnicodeError):
+        return True
+    if isinstance(e, oracledb.DatabaseError) and e.args:
+        return getattr(e.args[0], 'code', None) in ENCODING_ORA_CODES
+    return False
+
+
+def clob_as_str(cursor: oracledb.Cursor, metadata):
+    # Materialize CLOBs at fetch time, so decoding errors surface inside fetchall()
+    # (while the connection is still open) instead of in a later LOB.read().
+    if metadata.type_code is oracledb.DB_TYPE_CLOB:
+        return cursor.var(oracledb.DB_TYPE_LONG, arraysize=cursor.arraysize)
+
+
+def replace_bad_bytes(cursor: oracledb.Cursor, metadata):
+    # Lossy fetch: undecodable bytes become U+FFFD instead of raising.
+    if metadata.type_code in (oracledb.DB_TYPE_VARCHAR, oracledb.DB_TYPE_CHAR, oracledb.DB_TYPE_LONG):
+        return cursor.var(metadata.type_code, size=metadata.max_size or 0,
+                          arraysize=cursor.arraysize, encoding_errors='replace')
+    if metadata.type_code is oracledb.DB_TYPE_CLOB:
+        return cursor.var(oracledb.DB_TYPE_LONG, arraysize=cursor.arraysize, encoding_errors='replace')
+
+
 def get_env_or_raise(key: str):
     try:
         return os.environ[key]
