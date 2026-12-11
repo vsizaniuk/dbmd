@@ -149,9 +149,15 @@ class Exporter(ABC):
 
         return result
 
-    @staticmethod
-    def source_placeholder(error: str) -> str:
-        return f'-- Source not exported: encoding error.\n-- {error}\n'
+    SOURCE_PLACEHOLDER = '-- Source not exported: encoding error.'
+
+    @classmethod
+    def source_placeholder(cls, error: str) -> str:
+        return f'{cls.SOURCE_PLACEHOLDER}\n-- {error}\n'
+
+    @classmethod
+    def is_source_placeholder(cls, source: str) -> bool:
+        return source.startswith(cls.SOURCE_PLACEHOLDER)
 
     @abstractmethod
     def gather_data(self) -> AsyncGenerator[tuple[MDBaseModel, str | None]]:

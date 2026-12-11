@@ -5,7 +5,7 @@ from enum import Enum
 
 class ExporterSQL(Enum):
 
-    def execute(self, cursor: oracledb.Cursor, parameters: tuple = ()):
+    def execute(self, cursor: oracledb.Cursor, parameters: tuple | dict = ()):
         cursor.execute(self.value, parameters)
 
 

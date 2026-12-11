@@ -1,6 +1,6 @@
 from oracledb import Connection
 
-from dbmd.ora.exporter.sql import ExporterSQL
+from dbmd.ora.exporter.sql import ExporterSQL, clob_as_str, replace_bad_bytes
 
 
 class PackagesSQL(ExporterSQL):
@@ -89,38 +89,73 @@ class PackagesSQL(ExporterSQL):
            and (:name is null or t.object_name = :name)
     '''
 
-    select_packages_definitions = '''
-    select t.name as package_name,
-           t.type,
-           json_arrayagg(t.text order by t.LINE returning clob) as definition
-        
+    # Can raise ORA-40474 on invalid UTF-8: fetch_sources then falls back to one object at a time.
+    # One row per spec / body: they are fetched (and fall back) independently.
+    select_packages_sources = '''
+    select t.name, t.type,
+           json_arrayagg(t.text order by t.line returning clob) as definition
       from all_source t
      where t.type in ('PACKAGE BODY', 'PACKAGE')
        and t.owner = :schema
        and (:name is null or t.name = :name)
-       and not exists (
-               select 1
-                 from all_source s
-                where s.owner = t.owner
-                  and s.name  = t.name
-                  and s.type  = t.type
-                  and asciistr(s.text) != s.text
-           )
+       and (:type is null or t.type = :type)
      group by t.name, t.type
+    '''
+
+    select_packages_source_keys = '''
+    select distinct t.name, t.type
+      from all_source t
+     where t.type in ('PACKAGE BODY', 'PACKAGE')
+       and t.owner = :schema
+       and (:name is null or t.name = :name)
+    '''
+
+    # Recovery path: plain text, no functions on it in Oracle (json_arrayagg, regexp_like, ...
+    # can raise on invalid bytes); bad bytes are replaced on the client (replace_bad_bytes).
+    select_packages_source_lines = '''
+    select t.text
+      from all_source t
+     where t.owner = :schema
+       and t.name = :name
+       and t.type = :type
+     order by t.line
     '''
 
 
 def get_packages(conn: Connection, schema: str, name: str | None = None):
+    """CLOBs already read into str: the connection goes back to the pool right after."""
 
     with conn.cursor() as cur:
+        cur.outputtypehandler = clob_as_str
         PackagesSQL.select_packages.execute(cur, {'schema': schema, 'name': name})
 
         return cur.fetchall()
 
 
-def get_packages_definitions(conn: Connection, schema: str, name: str | None = None):
+def get_packages_sources(conn: Connection, schema: str, name: str | None = None, o_type: str | None = None):
+    """[(name, type, definition_json)], CLOBs already read into str."""
 
     with conn.cursor() as cur:
-        PackagesSQL.select_packages_definitions.execute(cur, {'schema': schema, 'name': name})
+        cur.outputtypehandler = clob_as_str
+        PackagesSQL.select_packages_sources.execute(cur, {'schema': schema, 'name': name, 'type': o_type})
 
         return cur.fetchall()
+
+
+def get_packages_source_keys(conn: Connection, schema: str, name: str | None = None):
+    """[(name, type)] of specs and bodies that have source."""
+
+    with conn.cursor() as cur:
+        PackagesSQL.select_packages_source_keys.execute(cur, {'schema': schema, 'name': name})
+
+        return cur.fetchall()
+
+
+def get_packages_source_lines(conn: Connection, schema: str, name: str, o_type: str):
+    """Source lines of one spec / body, undecodable bytes replaced by U+FFFD."""
+
+    with conn.cursor() as cur:
+        cur.outputtypehandler = replace_bad_bytes
+        PackagesSQL.select_packages_source_lines.execute(cur, {'schema': schema, 'name': name, 'type': o_type})
+
+        return [text for (text,) in cur.fetchall()]
