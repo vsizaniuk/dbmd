@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import AsyncGenerator
 
 from dbmd.ora.exporter.exporter import Exporter
@@ -14,45 +13,41 @@ class TypesExporter(Exporter):
         super().__init__(schema, subdir)
 
 
-    async def get_collection_types(self):
+    @staticmethod
+    def source_key(name: str, o_type: str) -> str:
+        return f'{name}~{o_type}'
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
+    async def get_types_sources(self) -> dict[str, str]:
+        """Source text per type spec / body (collection, scalar and object types), keyed by source_key(name, type)."""
 
-            return sql.get_collection_types(conn, self.schema, self.name)
+        def from_rows(rows):
+            return {self.source_key(name, o_type): ''.join(self.read_clob_json(definition) or [])
+                    for name, o_type, definition in rows}
 
-        return await asyncio.to_thread(query_f)
+        def bulk(conn):
+            return from_rows(sql.get_types_sources(conn, self.schema, self.name))
 
-    async def get_scalar_types(self):
+        def keys(conn):
+            return [self.source_key(name, o_type)
+                    for name, o_type in sql.get_types_source_keys(conn, self.schema, self.name)]
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
+        def single(conn, key):
+            name, o_type = key.rsplit('~', 1)
+            return from_rows(sql.get_types_sources(conn, self.schema, name, o_type)).get(key)
 
-            return sql.get_scalar_types(conn, self.schema, self.name)
+        def recover(conn, key):
+            name, o_type = key.rsplit('~', 1)
+            lines = sql.get_types_source_lines(conn, self.schema, name, o_type)
+            return ''.join(lines) if lines else None
 
-        return await asyncio.to_thread(query_f)
+        return await self.fetch_sources('type', bulk, keys, single, recover, self.source_placeholder)
 
-    async def get_object_types(self):
-
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
-
-            return sql.get_object_types(conn, self.schema, self.name)
-
-        return await asyncio.to_thread(query_f)
-
-    async def get_object_types_definitions(self):
-
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
-
-            return sql.get_object_types_definitions(conn, self.schema, self.name)
-
-        return await asyncio.to_thread(query_f)
+    def type_spec(self, sources: dict[str, str], type_name: str, kind: str) -> str:
+        """Spec source of a collection / scalar type, warned when missing (it is rendered into the .md)."""
+        spec = sources.get(self.source_key(type_name, 'TYPE'), '')
+        if not spec:
+            self.warn_no_source(kind, type_name, 'exported without definition (no rows in all_source: dropped meanwhile?)')
+        return spec
 
     def convert_ot_attributes(self, attributes):
 
@@ -84,62 +79,58 @@ class TypesExporter(Exporter):
 
 
     async def gather_data(self) -> AsyncGenerator[tuple[MDBaseModel, str | None]]:
-        try:
 
-            collection_types = await self.get_collection_types()
-            scalar_types = await self.get_scalar_types()
-            object_types = await self.get_object_types()
-            definitions = {f'{name}~{o_type}': definition for name, o_type, definition in
-                           await self.get_object_types_definitions()}
+        collection_types = await self.run_query(sql.get_collection_types, self.schema, self.name)
+        scalar_types = await self.run_query(sql.get_scalar_types, self.schema, self.name)
+        object_types = await self.run_query(sql.get_object_types, self.schema, self.name)
+        sources = await self.get_types_sources()
 
-            for type_name, col_type_type, dependencies, definition in collection_types:
+        for type_name, col_type_type, dependencies in collection_types:
 
-                dependencies = self.convert_dependencies(dependencies)
-                definition = self.read_clob_json(definition) or []
-                definition = ''.join(definition)
+            collection_type = CollectionTypeDetails(db_schema=self.schema,
+                                                    collection_type=CollectionTypes[col_type_type],
+                                                    name=type_name,
+                                                    dependencies=self.convert_dependencies(dependencies),
+                                                    definition=self.type_spec(sources, type_name, 'collection type'))
 
-                collection_type = CollectionTypeDetails(db_schema=self.schema,
-                                                        collection_type=CollectionTypes[col_type_type],
-                                                        name=type_name,
-                                                        dependencies=dependencies,
-                                                        definition=definition)
+            yield collection_type, None
 
-                yield collection_type, None
+        for type_name in scalar_types:
 
-            for type_name, definition in scalar_types:
-                definition = self.read_clob_json(definition) or []
-                definition = ''.join(definition)
+            scalar_type = ScalarType(db_schema=self.schema,
+                                     name=type_name,
+                                     definition=self.type_spec(sources, type_name, 'scalar type'))
 
-                scalar_type = ScalarType(db_schema=self.schema,
-                                         name=type_name,
-                                         definition=definition)
+            yield scalar_type, None
 
-                yield scalar_type, None
+        for object_type, dependencies, attributes, methods in object_types:
+            object_type = self.read_clob_json(object_type) or dict()
+            dependencies = self.convert_dependencies(dependencies)
+            attributes = self.convert_ot_attributes(attributes)
+            methods = self.convert_ot_methods(methods)
 
-            for object_type, dependencies, attributes, methods in object_types:
-                object_type = self.read_clob_json(object_type) or dict()
-                dependencies = self.convert_dependencies(dependencies)
-                attributes = self.convert_ot_attributes(attributes)
-                methods = self.convert_ot_methods(methods)
+            ot_name = object_type['name']
 
-                ot_name = object_type['name']
+            ot = ObjectTypeDetails(db_schema=self.schema,
+                                   name=ot_name,
+                                   has_methods=object_type['methods_cnt'] > 0,
+                                   attributes=attributes,
+                                   methods=methods,
+                                   dependencies=dependencies)
 
-                ot = ObjectTypeDetails(db_schema=self.schema,
-                                       name=ot_name,
-                                       has_methods=object_type['methods_cnt'] > 0,
-                                       attributes=attributes,
-                                       methods=methods,
-                                       dependencies=dependencies)
+            spec_definition = sources.get(self.source_key(ot_name, 'TYPE'))
+            body_definition = sources.get(self.source_key(ot_name, 'TYPE BODY'), '')
 
-                spec_definition = self.read_clob_json(definitions.get(f'{ot_name}~TYPE')) or []
-                body_definition = self.read_clob_json(definitions.get(f'{ot_name}~TYPE BODY')) or []
+            if not spec_definition:
+                self.warn_no_source('object type', ot_name, 'exported without definition (no spec rows in all_source: dropped meanwhile?)')
+                definition = None
+            else:
+                if object_type['has_body'] and not body_definition:
+                    self.warn_no_source('object type body', ot_name,
+                                        'spec exported without body (no body rows in all_source: dropped meanwhile?)')
+                # spec and body each closed with '/' (not after a placeholder), as in packages
+                definition = self.close_unit(spec_definition)
+                if body_definition:
+                    definition += self.close_unit(body_definition)
 
-                if spec_definition:
-                    definition = ''.join(spec_definition) + '\n/\n' + ''.join(body_definition)
-                else:
-                    definition = None
-
-                yield ot, definition
-
-        finally:
-            self.cleanup()
+            yield ot, definition

@@ -13,10 +13,6 @@ class PackagesExporter(Exporter):
         super().__init__(schema, subdir)
 
 
-    @classmethod
-    def close_unit(cls, source: str) -> str:
-        return source if cls.is_source_placeholder(source) else source + '\n/\n'
-
     @staticmethod
     def source_key(name: str, o_type: str) -> str:
         return f'{name}~{o_type}'

@@ -173,6 +173,12 @@ class Exporter(ABC):
     def is_source_placeholder(cls, source: str) -> bool:
         return source.startswith(cls.SOURCE_PLACEHOLDER)
 
+    @classmethod
+    def close_unit(cls, source: str) -> str:
+        """Close a PL/SQL unit with '/' so the file runs as a script; not after a placeholder:
+        '/' after a comment re-runs the buffer in SQL*Plus."""
+        return source if cls.is_source_placeholder(source) else source + '\n/\n'
+
     @abstractmethod
     def gather_data(self) -> AsyncGenerator[tuple[MDBaseModel, str | None]]:
         ...

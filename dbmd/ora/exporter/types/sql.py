@@ -1,6 +1,6 @@
 from oracledb import Connection
 
-from dbmd.ora.exporter.sql import ExporterSQL
+from dbmd.ora.exporter.sql import ExporterSQL, clob_as_str, replace_bad_bytes
 
 
 class TypesSQL(ExporterSQL):
@@ -21,58 +21,28 @@ class TypesSQL(ExporterSQL):
              and ut.owner = :schema
              and (:name is null or ut.type_name = :name)
            group by ud.name)
-        select t.type_name, 
-               t.collection_type,
-               d.dependencies, 
-               t.definition
-          from (select t.type_name,
-                       max(case when lower(s.text) like '%varray%' then 'VARRAY' 
-                                when lower(s.text) like '%table%' then 'TABLE' end) as collection_type,
-                       json_arrayagg(s.text order by s.line returning clob) as definition
-                  from all_types t
-                  left join all_source s
-                    on t.type_name = s.name
-                   and t.owner = s.owner
-                   and s.type = 'TYPE'
-                   and not exists (
-                           select 1
-                             from all_source sx
-                            where sx.owner = s.owner
-                              and sx.name  = s.name
-                              and sx.type  = s.type
-                              and asciistr(sx.text) != sx.text
-                       )
-
-                 where t.typecode = 'COLLECTION'
-                   and t.owner = :schema
-                   and (:name is null or t.type_name = :name)
-                 group by t.type_name) t
+        select t.type_name,
+               decode(c.coll_type, 'VARYING ARRAY', 'VARRAY', c.coll_type) as collection_type,
+               d.dependencies
+          from all_types t
+          join all_coll_types c
+            on c.owner = t.owner
+           and c.type_name = t.type_name
           left join dependencies d
             on t.type_name = d.name
+         where t.typecode = 'COLLECTION'
+           and t.owner = :schema
+           and (:name is null or t.type_name = :name)
     '''
 
     select_scalar_types = '''
-    select t.type_name,
-           json_arrayagg(s.text order by s.line returning clob) as definition
+    select t.type_name
       from all_types t
-      left join all_source s
-        on t.type_name = s.name
-       and t.owner = s.owner
-       and s.type = 'TYPE'
-       and not exists (
-               select 1
-                 from all_source sx
-                where sx.owner = s.owner
-                  and sx.name  = s.name
-                  and sx.type  = s.type
-                  and asciistr(sx.text) != sx.text
-           )
      where t.typecode != 'COLLECTION'
        and t.owner = :schema
        and (:name is null or t.type_name = :name)
        and not exists
      (select 1 from all_type_attrs a where a.type_name = t.type_name and a.owner = t.owner)
-     group by t.type_name
     '''
 
     select_object_types = '''
@@ -126,7 +96,18 @@ class TypesSQL(ExporterSQL):
                            'super_name' value t.supertype_name,
                            'name' value t.type_name,
                            'attributes_cnt' value t.attributes,
-                           'methods_cnt' value t.methods) as "object_type",
+                           'methods_cnt' value t.methods,
+                           -- all_types has no body flag: same check as has_body in packages
+                           'has_body' value case
+                                              when exists (select 1
+                                                             from all_objects b
+                                                            where b.owner = t.owner
+                                                              and b.object_name = t.type_name
+                                                              and b.object_type = 'TYPE BODY') then
+                                               1
+                                              else
+                                               0
+                                            end) as "object_type",
                d.dependencies,
                a."attributes",
                m.methods
@@ -146,50 +127,91 @@ class TypesSQL(ExporterSQL):
          (select 1 from all_type_attrs a where a.type_name = t.type_name and a.owner = t.owner)
     '''
 
-    select_object_types_definitions = '''
-        select t.name as type_name,
-               t.type,
-               json_arrayagg(t.text order by t.LINE returning clob) as definition
-        
-          from all_source t
-         where t.type in ('TYPE BODY', 'TYPE')
-           and t.owner = :schema
-           and (:name is null or t.name = :name)
-           and not exists (
-                   select 1
-                     from all_source s
-                    where s.owner = t.owner
-                      and s.name  = t.name
-                      and s.type  = t.type
-                      and asciistr(s.text) != s.text
-               )
-         group by t.name, t.type
-        '''
+    # Can raise ORA-40474 on invalid UTF-8: fetch_sources then falls back to one object at a time.
+    # Spec and body of every type (collection, scalar, object), fetched and falling back independently.
+    select_types_sources = '''
+    select t.name, t.type,
+           json_arrayagg(t.text order by t.line returning clob) as definition
+      from all_source t
+     where t.type in ('TYPE BODY', 'TYPE')
+       and t.owner = :schema
+       and (:name is null or t.name = :name)
+       and (:type is null or t.type = :type)
+     group by t.name, t.type
+    '''
+
+    select_types_source_keys = '''
+    select distinct t.name, t.type
+      from all_source t
+     where t.type in ('TYPE BODY', 'TYPE')
+       and t.owner = :schema
+       and (:name is null or t.name = :name)
+    '''
+
+    # Recovery path: plain text, no functions on it in Oracle (json_arrayagg, regexp_like, ...
+    # can raise on invalid bytes); bad bytes are replaced on the client (replace_bad_bytes).
+    select_types_source_lines = '''
+    select t.text
+      from all_source t
+     where t.owner = :schema
+       and t.name = :name
+       and t.type = :type
+     order by t.line
+    '''
+
 
 def get_collection_types(conn: Connection, schema: str, name: str | None = None):
+    """CLOBs already read into str: the connection goes back to the pool right after."""
 
     with conn.cursor() as cur:
+        cur.outputtypehandler = clob_as_str
         TypesSQL.select_collection_types.execute(cur, {'schema': schema, 'name': name})
 
         return cur.fetchall()
+
 
 def get_scalar_types(conn: Connection, schema: str, name: str | None = None):
 
     with conn.cursor() as cur:
         TypesSQL.select_scalar_types.execute(cur, {'schema': schema, 'name': name})
 
-        return cur.fetchall()
+        return [type_name for (type_name,) in cur.fetchall()]
+
 
 def get_object_types(conn: Connection, schema: str, name: str | None = None):
+    """CLOBs already read into str: the connection goes back to the pool right after."""
 
     with conn.cursor() as cur:
+        cur.outputtypehandler = clob_as_str
         TypesSQL.select_object_types.execute(cur, {'schema': schema, 'name': name})
 
         return cur.fetchall()
 
-def get_object_types_definitions(conn: Connection, schema: str, name: str | None = None):
+
+def get_types_sources(conn: Connection, schema: str, name: str | None = None, o_type: str | None = None):
+    """[(name, type, definition_json)], CLOBs already read into str."""
 
     with conn.cursor() as cur:
-        TypesSQL.select_object_types_definitions.execute(cur, {'schema': schema, 'name': name})
+        cur.outputtypehandler = clob_as_str
+        TypesSQL.select_types_sources.execute(cur, {'schema': schema, 'name': name, 'type': o_type})
 
         return cur.fetchall()
+
+
+def get_types_source_keys(conn: Connection, schema: str, name: str | None = None):
+    """[(name, type)] of type specs and bodies that have source."""
+
+    with conn.cursor() as cur:
+        TypesSQL.select_types_source_keys.execute(cur, {'schema': schema, 'name': name})
+
+        return cur.fetchall()
+
+
+def get_types_source_lines(conn: Connection, schema: str, name: str, o_type: str):
+    """Source lines of one type spec / body, undecodable bytes replaced by U+FFFD."""
+
+    with conn.cursor() as cur:
+        cur.outputtypehandler = replace_bad_bytes
+        TypesSQL.select_types_source_lines.execute(cur, {'schema': schema, 'name': name, 'type': o_type})
+
+        return [text for (text,) in cur.fetchall()]
