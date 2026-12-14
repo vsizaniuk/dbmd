@@ -1,60 +1,86 @@
 from oracledb import Connection
 
-from dbmd.ora.exporter.sql import ExporterSQL
+from dbmd.ora.exporter.sql import ExporterSQL, clob_as_str, replace_bad_bytes
 
 
 class TablesSQL(ExporterSQL):
 
+    # Metadata only, no free text (comments and defaults are fetched by get_tables_texts),
+    # so undecodable bytes in one table can't fail this query.
     select_tables = '''
-    with
-      function long_to_varchar(p_schema varchar2, p_table varchar2, p_column varchar2) return varchar2 is
-        l_val varchar2(4000);
-        l_long_val long;
-      begin
-        select data_default
-          into l_long_val
-          from all_tab_columns
-         where table_name = p_table
-           and column_name = p_column
-           and owner = p_schema;
-               
-        l_val := substr(l_long_val, 1, 4000);
-        return l_val;
-      exception
-        when no_data_found then
-          return null;
-      end;
-          
     select t.table_name,
-           tc.comments as "description",
            col."columns",
            t.num_rows as row_count
-        
       from all_tables t
-      left join all_tab_comments tc 
-        on t.table_name = tc.table_name
-       and t.owner = tc.owner 
-      left join lateral (select json_arrayagg(json_object('name' value c.column_name,
-                                                          'type' value json_object('name' value c.data_type,
-                                                                                   'length' value c.data_length,
-                                                                                   'precision' value c.data_precision,
-                                                                                   'scale' value c.data_scale),
-                                                          'nullable' value c.nullable,
-                                                          'default' value long_to_varchar(c.owner, c.table_name,c.column_name), 
-                                                          'description' value cc.comments) returning clob) as "columns"
-                           from all_tab_columns c
-                           join all_col_comments cc
-                             on c.table_name = cc.table_name
-                            and c.column_name = cc.column_name
-                            and c.owner = cc.owner 
-                          where t.table_name = c.table_name
-                            and t.owner = cc.owner) col
-        on 1 = 1
-      
-      where t.owner = :schema
-        and (:name is null or t.table_name = :name)
-
+      left join (select c.table_name,
+                        json_arrayagg(json_object('name' value c.column_name,
+                                                  'type' value json_object('name' value c.data_type,
+                                                                           'length' value c.data_length,
+                                                                           'precision' value c.data_precision,
+                                                                           'scale' value c.data_scale),
+                                                  'nullable' value c.nullable)
+                                      order by c.column_id returning clob) as "columns"
+                   from all_tab_columns c
+                  where c.owner = :schema
+                    and (:name is null or c.table_name = :name)
+                  group by c.table_name) col
+        on col.table_name = t.table_name
+     where t.owner = :schema
+       and (:name is null or t.table_name = :name)
      order by t.table_name
+    '''
+
+    select_table_names = '''
+    select t.table_name
+      from all_tables t
+     where t.owner = :schema
+       and (:name is null or t.table_name = :name)
+    '''
+
+    # The free-text parts, which can hold undecodable bytes: kept as plain columns,
+    # no functions on them in Oracle (json_*, substr, ... can raise on invalid bytes).
+    # data_default and column_expression are LONGs, fetched as is to the client.
+    select_tables_comments = '''
+    select t.table_name, tc.comments
+      from all_tables t
+      left join all_tab_comments tc
+        on tc.owner = t.owner
+       and tc.table_name = t.table_name
+       and tc.table_type = 'TABLE'
+     where t.owner = :schema
+       and (:name is null or t.table_name = :name)
+    '''
+
+    select_tables_col_comments = '''
+    select c.table_name, c.column_name, c.comments
+      from all_col_comments c
+     where c.owner = :schema
+       and (:name is null or c.table_name = :name)
+       and c.comments is not null
+       and exists (select 1
+                     from all_tables t
+                    where t.owner = c.owner
+                      and t.table_name = c.table_name)
+    '''
+
+    select_tables_col_defaults = '''
+    select c.table_name, c.column_name, c.data_default
+      from all_tab_columns c
+     where c.owner = :schema
+       and (:name is null or c.table_name = :name)
+       and c.default_length > 0
+       and exists (select 1
+                     from all_tables t
+                    where t.owner = c.owner
+                      and t.table_name = c.table_name)
+    '''
+
+    select_tables_ind_expressions = '''
+    select e.table_name, e.index_owner, e.index_name, e.column_expression
+      from all_ind_expressions e
+     where e.table_owner = :schema
+       and (:name is null or e.table_name = :name)
+     order by e.table_name, e.index_owner, e.index_name, e.column_position
     '''
 
     select_table_constraints = '''
@@ -74,30 +100,30 @@ class TablesSQL(ExporterSQL):
            cons.constraint_type,
            cons.constraint_name,
            cons.delete_rule,
-           json_arrayagg(cons_c.column_name order by cons_c.position) 
+           json_arrayagg(cons_c.column_name order by cons_c.position)
                as constrained_columns,
-           case when cons.constraint_type = 'R' then 
+           case when cons.constraint_type = 'R' then
            json_object(
              'schema'  value cons.r_owner,
              'table'   value ref_cons.table_name,
              'columns' value json_arrayagg(ref_c.column_name order by ref_c.position)
            ) end as ref_constraint
-        
+
     from all_constraints cons
-        
+
     join all_cons_columns cons_c
       on cons.constraint_name = cons_c.constraint_name
      and cons.owner = cons_c.owner
-        
+
     left join all_constraints ref_cons
       on cons.r_owner = ref_cons.owner
      and cons.r_constraint_name = ref_cons.constraint_name
-        
+
     left join all_cons_columns ref_c
       on ref_cons.constraint_name = ref_c.constraint_name
      and ref_cons.owner = ref_c.owner
      and ref_c.position = cons_c.position
-        
+
     where cons.constraint_type in ('U', 'R', 'P')
       and cons.owner = :schema
       and (:name is null or cons.table_name = :name)
@@ -109,7 +135,7 @@ class TablesSQL(ExporterSQL):
              cons.delete_rule,
              cons.r_owner,
              ref_cons.table_name) t
-        
+
     group by t.table_name
     '''
 
@@ -131,29 +157,8 @@ class TablesSQL(ExporterSQL):
     order by tr.table_name
     '''
 
+    # Expressions of function-based indexes are fetched by get_tables_texts (free text).
     select_table_indexes = '''
-    with
-      function long_to_varchar(p_schema varchar2, p_index varchar2, p_table in varchar2) return varchar2 is
-        l_val varchar2(4000);
-      begin
-            
-        for rec in (
-        select t.column_expression
-          from all_ind_expressions t
-         where t.table_name = p_table
-           and t.index_name = p_index
-           and t.index_owner = p_schema
-         order by t.column_position) loop
-           if l_val is null then 
-             l_val := substr(rec.column_expression, 1, 4000);
-           else 
-             l_val := l_val || ':' || substr(rec.column_expression, 1, 4000);
-           end if;
-        end loop;
-            
-        return l_val;
-      end;
-        
     select table_name,
            json_arrayagg("index" returning clob) as "indexes"
       from (
@@ -162,16 +167,15 @@ class TablesSQL(ExporterSQL):
            'db_schema' value i.owner,
            'name' value i.index_name,
            'type' value i.index_type,
-           'columns' value json_arrayagg(ic.column_name order by ic.column_position),
-           'expression' value long_to_varchar(i.owner, i.index_name, i.table_name)
+           'columns' value json_arrayagg(ic.column_name order by ic.column_position)
            ) as "index"
-               
+
       from all_indexes i
-      join all_ind_columns ic 
+      join all_ind_columns ic
         on i.index_name = ic.index_name
        and i.table_name = ic.table_name
        and i.owner = ic.index_owner
-          
+
      where i.index_type != 'LOB'
        and i.table_owner = :schema
        and (:name is null or i.table_name = :name)
@@ -219,6 +223,8 @@ class TablesSQL(ExporterSQL):
     # CREATE TABLE (with constraints) + standalone indexes + comments.
     # Indexes backing PK/UK constraints are skipped: they are created by the constraint itself.
     # Objects GET_DDL cannot produce (e.g. SYS_IOT_OVER_* overflow segments) yield null.
+    # The DDL holds comments and defaults verbatim: undecodable bytes in them fail decoding
+    # on the client, and fetch_sources then falls back to one table at a time.
     select_table_ddls = '''
     with
       function table_ddl(p_owner varchar2, p_table varchar2) return clob is
@@ -261,50 +267,74 @@ class TablesSQL(ExporterSQL):
     '''
 
 
-def get_tables(conn: Connection, schema: str, name: str | None = None):
+def _fetch_all(conn: Connection, query: TablesSQL, schema: str, name: str | None):
+    """CLOBs already read into str: the connection goes back to the pool right after."""
 
     with conn.cursor() as cur:
-        TablesSQL.select_tables.execute(cur, {'schema': schema, 'name': name})
+        cur.outputtypehandler = clob_as_str
+        query.execute(cur, {'schema': schema, 'name': name})
 
         return cur.fetchall()
+
+
+def get_tables(conn: Connection, schema: str, name: str | None = None):
+    """[(name, columns_json, row_count)]."""
+    return _fetch_all(conn, TablesSQL.select_tables, schema, name)
 
 
 def get_table_constraints(conn: Connection, schema: str, name: str | None = None):
-
-    with conn.cursor() as cur:
-        TablesSQL.select_table_constraints.execute(cur, {'schema': schema, 'name': name})
-
-        return cur.fetchall()
+    return _fetch_all(conn, TablesSQL.select_table_constraints, schema, name)
 
 
 def get_table_triggers(conn: Connection, schema: str, name: str | None = None):
-
-    with conn.cursor() as cur:
-        TablesSQL.select_table_triggers.execute(cur, {'schema': schema, 'name': name})
-
-        return cur.fetchall()
+    return _fetch_all(conn, TablesSQL.select_table_triggers, schema, name)
 
 
 def get_table_indexes(conn: Connection, schema: str, name: str | None = None):
-
-    with conn.cursor() as cur:
-        TablesSQL.select_table_indexes.execute(cur, {'schema': schema, 'name': name})
-
-        return cur.fetchall()
+    return _fetch_all(conn, TablesSQL.select_table_indexes, schema, name)
 
 
 def get_table_partitions(conn: Connection, schema: str, name: str | None = None):
+    return _fetch_all(conn, TablesSQL.select_table_partitions, schema, name)
+
+
+def get_table_names(conn: Connection, schema: str, name: str | None = None):
 
     with conn.cursor() as cur:
-        TablesSQL.select_table_partitions.execute(cur, {'schema': schema, 'name': name})
+        TablesSQL.select_table_names.execute(cur, {'schema': schema, 'name': name})
 
-        return cur.fetchall()
+        return [n for (n,) in cur.fetchall()]
 
 
-def get_table_ddls(conn: Connection, schema: str, name: str | None = None) -> dict[str, str]:
+def get_tables_texts(conn: Connection, schema: str, name: str | None = None, lossy: bool = False):
+    """(comments, col_comments, col_defaults, ind_expressions) rows: see the select_tables_* queries.
+
+    lossy: undecodable bytes are replaced by U+FFFD instead of raising (recovery path).
+    """
 
     with conn.cursor() as cur:
+        if lossy:
+            cur.outputtypehandler = replace_bad_bytes
+        params = {'schema': schema, 'name': name}
+
+        result = []
+        for query in (TablesSQL.select_tables_comments, TablesSQL.select_tables_col_comments,
+                      TablesSQL.select_tables_col_defaults, TablesSQL.select_tables_ind_expressions):
+            query.execute(cur, params)
+            result.append(cur.fetchall())
+
+        return tuple(result)
+
+
+def get_table_ddls(conn: Connection, schema: str, name: str | None = None, lossy: bool = False) -> dict[str, str]:
+    """{table: ddl}; tables GET_DDL cannot produce are left out.
+
+    lossy: undecodable bytes are replaced by U+FFFD instead of raising (recovery path).
+    """
+
+    with conn.cursor() as cur:
+        cur.outputtypehandler = replace_bad_bytes if lossy else clob_as_str
         TablesSQL.set_ddl_transform_params.execute(cur)
         TablesSQL.select_table_ddls.execute(cur, {'schema': schema, 'name': name})
 
-        return {table: ddl.read().strip() + '\n' for table, ddl in cur if ddl is not None}
+        return {table: ddl.strip() + '\n' for table, ddl in cur.fetchall() if ddl is not None}

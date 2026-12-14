@@ -131,6 +131,10 @@ class TableSchema(MDBaseModel):
         for col in self.columns:
             res += f'{col}\n'
 
+        if self.description:
+            res += '## Description\n'
+            res += f'{self.description}\n'
+
         if self.primary_key:
             res += '## Primary key\n'
             res += f'{self.primary_key}\n'

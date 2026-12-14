@@ -1,6 +1,5 @@
-import asyncio
-import json
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass, field
 
 from dbmd.ora.exporter.exporter import Exporter
 from dbmd.ora.exporter.serializers import ColumnType
@@ -10,6 +9,15 @@ from .serializer import (TableSchema, UniqueConstraint, ForeignKeyReference,
                          ForeignKey, TableTrigger, Index, Column, Partitioning)
 
 
+@dataclass
+class TableText:
+    """The free-text parts of a table: the ones that can hold undecodable bytes."""
+    description: str | None = None
+    column_descriptions: dict[str, str] = field(default_factory=dict)
+    column_defaults: dict[str, str] = field(default_factory=dict)
+    # (index owner, index name) -> expressions of its columns, joined with ':'
+    index_expressions: dict[tuple[str, str], str] = field(default_factory=dict)
+
 
 class TablesExporter(Exporter):
 
@@ -17,75 +25,68 @@ class TablesExporter(Exporter):
     def __init__(self, schema: str = None, subdir: str = 'tables'):
         super().__init__(schema, subdir)
 
-    async def get_tables(self):
+    @staticmethod
+    def texts_from_rows(comments, col_comments, col_defaults, ind_expressions) -> dict[str, TableText]:
+        """A table without a row in comments (dropped meanwhile) is left out."""
+        result = {table: TableText(description=comment) for table, comment in comments}
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
+        for table, column, comment in col_comments:
+            if table in result:
+                result[table].column_descriptions[column] = comment
 
-            return sql.get_tables(conn, self.schema, self.name)
+        for table, column, default in col_defaults:
+            if table in result:
+                result[table].column_defaults[column] = default
 
-        return await asyncio.to_thread(query_f)
+        # rows come ordered by column position
+        for table, index_owner, index_name, expression in ind_expressions:
+            if table in result and expression:
+                expressions = result[table].index_expressions
+                key = (index_owner, index_name)
+                expressions[key] = f'{expressions[key]}:{expression}' if key in expressions else expression
 
-    async def get_constraints(self):
+        return result
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
+    async def get_tables_texts(self) -> dict[str, TableText]:
+        """Comments, column defaults and index expressions per table name."""
 
-            return sql.get_table_constraints(conn, self.schema, self.name)
+        def bulk(conn):
+            return self.texts_from_rows(*sql.get_tables_texts(conn, self.schema, self.name))
 
-        return await asyncio.to_thread(query_f)
+        def names(conn):
+            return sql.get_table_names(conn, self.schema, self.name)
 
-    async def get_triggers(self):
+        def single(conn, name):
+            return self.texts_from_rows(*sql.get_tables_texts(conn, self.schema, name)).get(name)
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
+        def recover(conn, name):
+            return self.texts_from_rows(*sql.get_tables_texts(conn, self.schema, name, lossy=True)).get(name)
 
-            return sql.get_table_triggers(conn, self.schema, self.name)
+        def placeholder(error):
+            # no source file to put a placeholder in: the table goes out without comments,
+            # defaults and index expressions (fetch_sources logs the warning)
+            return TableText()
 
-        return await asyncio.to_thread(query_f)
+        return await self.fetch_sources('table texts', bulk, names, single, recover, placeholder)
 
-    async def get_indexes(self):
+    async def get_ddls(self) -> dict[str, str]:
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
-
-            return sql.get_table_indexes(conn, self.schema, self.name)
-
-        return await asyncio.to_thread(query_f)
-
-    async def get_partitions(self):
-
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
-
-            return sql.get_table_partitions(conn, self.schema, self.name)
-
-        return await asyncio.to_thread(query_f)
-
-    async def get_ddls(self):
-
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
-
+        def bulk(conn):
             return sql.get_table_ddls(conn, self.schema, self.name)
 
-        return await asyncio.to_thread(query_f)
+        def names(conn):
+            return sql.get_table_names(conn, self.schema, self.name)
 
-    @staticmethod
-    def convert_columns(columns):
-        if columns:
-            if not isinstance(columns, str):
-                columns = columns.read()
+        def single(conn, name):
+            return sql.get_table_ddls(conn, self.schema, name).get(name)
 
-            columns = json.loads(columns)
-        else:
-            columns = []
+        def recover(conn, name):
+            return sql.get_table_ddls(conn, self.schema, name, lossy=True).get(name)
+
+        return await self.fetch_sources('table ddl', bulk, names, single, recover, self.source_placeholder)
+
+    def convert_columns(self, columns, text: TableText):
+        columns = self.read_clob_json(columns) or []
 
         for col in columns:
 
@@ -95,17 +96,12 @@ class TablesExporter(Exporter):
                 name=col['name'],
                 type=col_type,
                 nullable=col['nullable'].upper() == 'Y',
-                default=col['default'],
-                description=col['description'])
+                default=text.column_defaults.get(col['name']),
+                description=text.column_descriptions.get(col['name']))
 
     def convert_constraints(self, constraints):
 
-        if constraints:
-            if not isinstance(constraints, str):
-                constraints = constraints.read()
-            constraints = json.loads(constraints)
-        else:
-            constraints = []
+        constraints = self.read_clob_json(constraints) or []
 
         for cons in constraints:
             c_type = cons['constraint_type']
@@ -125,15 +121,9 @@ class TablesExporter(Exporter):
                 fk = ForeignKey(name=c_name, columns=c_columns, references=reference, on_delete=cons['delete_rule'])
                 yield c_type, fk
 
-    @staticmethod
-    def convert_triggers(triggers):
+    def convert_triggers(self, triggers):
 
-        if triggers:
-            if not isinstance(triggers, str):
-                triggers = triggers.read()
-            triggers = json.loads(triggers)
-        else:
-            triggers = []
+        triggers = self.read_clob_json(triggers) or []
 
         for trigger in triggers:
 
@@ -143,23 +133,18 @@ class TablesExporter(Exporter):
                                timing=trigger['event'],
                                status=trigger['status'])
 
-    @staticmethod
-    def convert_partitioning(data: list | None) -> Partitioning | None:
+    def convert_partitioning(self, data: list | None) -> Partitioning | None:
         if data is None:
             return None
         partitioning_type, partition_count, subpartitioning_type, subpartitions_per_partition, partition_key, subpartition_key = data
 
         if partition_key:
-            if not isinstance(partition_key, str):
-                partition_key = partition_key.read()
-            cols = json.loads(partition_key)
+            cols = self.read_clob_json(partition_key)
             partition_key = f'({", ".join(cols)})'
 
         sub_key = None
         if subpartition_key:
-            if not isinstance(subpartition_key, str):
-                subpartition_key = subpartition_key.read()
-            cols = json.loads(subpartition_key)
+            cols = self.read_clob_json(subpartition_key)
             sub_key = f'({", ".join(cols)})'
 
         return Partitioning(
@@ -171,56 +156,47 @@ class TablesExporter(Exporter):
             subpartitions_per_partition=subpartitions_per_partition
         )
 
-    @staticmethod
-    def convert_indexes(indexes):
+    def convert_indexes(self, indexes, text: TableText):
 
-        if indexes:
-            if not isinstance(indexes, str):
-                indexes = indexes.read()
-            indexes = json.loads(indexes)
-        else:
-            indexes = []
+        indexes = self.read_clob_json(indexes) or []
 
         for index in indexes:
 
             yield Index(name=index['name'],
                         type=index['type'],
                         columns=index['columns'],
-                        expression=index['expression'])
+                        expression=text.index_expressions.get((index['db_schema'], index['name'])))
 
     async def gather_data(self) -> AsyncGenerator[tuple[TableSchema, str | None]]:
-        try:
-            tables = await self.get_tables()
-            constraints = {tab: constraints for tab, constraints in await self.get_constraints()}
-            triggers = {tab: triggers for tab, triggers in await self.get_triggers()}
-            indexes = {tab: indexes for tab, indexes in await self.get_indexes()}
-            partitions = {tab: data for tab, *data in await self.get_partitions()}
-            ddls = await self.get_ddls()
 
-            for table_name, table_desc, table_columns, row_count in tables:
+        tables = await self.run_query(sql.get_tables, self.schema, self.name)
+        constraints = {tab: constraints for tab, constraints in await self.run_query(sql.get_table_constraints, self.schema, self.name)}
+        triggers = {tab: triggers for tab, triggers in await self.run_query(sql.get_table_triggers, self.schema, self.name)}
+        indexes = {tab: indexes for tab, indexes in await self.run_query(sql.get_table_indexes, self.schema, self.name)}
+        partitions = {tab: data for tab, *data in await self.run_query(sql.get_table_partitions, self.schema, self.name)}
+        texts = await self.get_tables_texts()
+        ddls = await self.get_ddls()
 
-                table_columns = [c for c in self.convert_columns(table_columns)]
-                table_constraints = constraints.get(table_name)
-                table_triggers = triggers.get(table_name)
-                table_indexes = indexes.get(table_name)
+        for table_name, table_columns, row_count in tables:
 
-                table = TableSchema(db_schema=self.schema,
-                                    name=table_name,
-                                    columns=table_columns,
-                                    row_count=row_count)
+            text = texts.get(table_name) or TableText()
 
-                table.triggers = [t for t in self.convert_triggers(table_triggers)]
-                table.indexes = [i for i in self.convert_indexes(table_indexes)]
-                table.partitioning = self.convert_partitioning(partitions.get(table_name))
+            table = TableSchema(db_schema=self.schema,
+                                name=table_name,
+                                description=text.description,
+                                columns=list(self.convert_columns(table_columns, text)),
+                                row_count=row_count)
 
-                for c_type, cons in self.convert_constraints(table_constraints):
-                    if c_type == 'P':
-                        table.primary_key = cons
-                    elif c_type == 'U':
-                        table.unique_constraints.append(cons)
-                    elif c_type == 'R':
-                        table.foreign_keys.append(cons)
+            table.triggers = list(self.convert_triggers(triggers.get(table_name)))
+            table.indexes = list(self.convert_indexes(indexes.get(table_name), text))
+            table.partitioning = self.convert_partitioning(partitions.get(table_name))
 
-                yield table, ddls.get(table_name)
-        finally:
-            self.cleanup()
+            for c_type, cons in self.convert_constraints(constraints.get(table_name)):
+                if c_type == 'P':
+                    table.primary_key = cons
+                elif c_type == 'U':
+                    table.unique_constraints.append(cons)
+                elif c_type == 'R':
+                    table.foreign_keys.append(cons)
+
+            yield table, ddls.get(table_name)
