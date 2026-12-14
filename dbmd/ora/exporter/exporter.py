@@ -231,6 +231,10 @@ class Exporter(ABC):
             conn.close()
         self.connections.clear()
 
+    def file_name(self, obj: MDBaseModel) -> str:
+        """Base name of the object's .md and definitions/.sql files."""
+        return obj.name
+
     async def export_md(self):
         path = os.path.join('.', 'mddb', self.schema, self.subdir)
         os.makedirs(path, exist_ok=True)
@@ -240,15 +244,16 @@ class Exporter(ABC):
 
         async for obj, definition in self.gather_data():
             logger.debug(f'Writing {obj.name}')
+            file_name = self.file_name(obj)
             definition_path = None
 
             if definition:
-                definition_path = os.path.join(path, 'definitions', f'{obj.name}.sql')
+                definition_path = os.path.join(path, 'definitions', f'{file_name}.sql')
                 os.makedirs(os.path.dirname(definition_path), exist_ok=True)
                 async with aiofiles.open(definition_path, 'w', encoding='utf-8') as f:
                     await f.write(definition)
 
-            file_path = os.path.join(path, f'{obj.name}.md')
+            file_path = os.path.join(path, f'{file_name}.md')
             async with aiofiles.open(file_path, 'w', encoding='utf-8') as f:
                 await f.write(obj.render_md(definition_path=definition_path))
 

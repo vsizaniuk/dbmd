@@ -35,11 +35,12 @@ class IndexSQL(ExporterSQL):
      order by object_name
     '''
 
+    # named like the trigger files: OWNER.NAME for triggers other schemas own on our tables
     select_triggers = '''
-    select trigger_name
+    select case when owner = :schema then trigger_name else owner || '.' || trigger_name end
       from all_triggers
      where :schema = any(owner, table_owner)
-     order by trigger_name
+     order by 1
     '''
 
     select_types = '''

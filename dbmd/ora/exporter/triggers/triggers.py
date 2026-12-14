@@ -30,6 +30,11 @@ class TriggersExporter(Exporter):
         # quoted like Oracle does: identifiers can't contain '"', so different (owner, name) never collide
         return f'"{owner}"."{name}"'
 
+    def file_name(self, obj: TriggerDetails) -> str:
+        """Triggers other schemas own on our tables are in scope too: OWNER.NAME keeps a same-name
+        trigger of another owner from overwriting ours. Same rule as the schema index."""
+        return obj.name if obj.db_schema == self.schema else f'{obj.db_schema}.{obj.name}'
+
     @classmethod
     def parse_signature(cls, lines: list[str]) -> str:
         """Header up to the body, e.g. 'TRIGGER x BEFORE UPDATE ON t FOR EACH ROW'.
