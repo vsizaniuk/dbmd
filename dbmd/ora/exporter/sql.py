@@ -31,11 +31,13 @@ def clob_as_str(cursor: oracledb.Cursor, metadata):
 
 def replace_bad_bytes(cursor: oracledb.Cursor, metadata):
     # Lossy fetch: undecodable bytes become U+FFFD instead of raising.
-    if metadata.type_code in (oracledb.DB_TYPE_VARCHAR, oracledb.DB_TYPE_CHAR, oracledb.DB_TYPE_LONG):
+    if metadata.type_code in (oracledb.DB_TYPE_VARCHAR, oracledb.DB_TYPE_CHAR):
         return cursor.var(metadata.type_code, size=metadata.max_size or 0,
                           arraysize=cursor.arraysize, encoding_errors='replace')
-    if metadata.type_code is oracledb.DB_TYPE_CLOB:
+    if metadata.type_code in (oracledb.DB_TYPE_CLOB, oracledb.DB_TYPE_LONG):
         return cursor.var(oracledb.DB_TYPE_LONG, arraysize=cursor.arraysize, encoding_errors='replace')
+
+    return None
 
 
 def get_env_or_raise(key: str):

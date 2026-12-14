@@ -1,11 +1,18 @@
-import asyncio
 from collections.abc import AsyncGenerator
+from typing import NamedTuple
 
 from dbmd.ora.exporter.exporter import Exporter
 from dbmd.ora.exporter.serializers import ColumnType
 
 from dbmd.ora.exporter.views import sql
 from .serializer import ViewSchema, ViewColumn
+
+
+class ViewText(NamedTuple):
+    """The free-text parts of a view: the ones that can hold undecodable bytes."""
+    definition: str
+    description: str | None
+    column_descriptions: dict[str, str]
 
 
 class ViewsExporter(Exporter):
@@ -15,17 +22,36 @@ class ViewsExporter(Exporter):
         super().__init__(schema, subdir)
 
 
-    async def get_views(self):
+    @staticmethod
+    def texts_from_rows(texts, col_comments) -> dict[str, ViewText]:
+        """A view without a row in texts (dropped meanwhile) is left out."""
+        result = {name: ViewText(view_sql or '', comment, {}) for name, view_sql, comment in texts}
+        for name, column, comment in col_comments:
+            if name in result:
+                result[name].column_descriptions[column] = comment
+        return result
 
-        def query_f():
-            conn = self.pool.acquire()
-            self.connections.append(conn)
+    async def get_views_texts(self) -> dict[str, ViewText]:
+        """View text and comments per view name."""
 
-            return sql.get_views(conn, self.schema, self.name)
+        def bulk(conn):
+            return self.texts_from_rows(*sql.get_views_texts(conn, self.schema, self.name))
 
-        return await asyncio.to_thread(query_f)
+        def names(conn):
+            return sql.get_view_names(conn, self.schema, self.name)
 
-    def convert_columns(self, columns):
+        def single(conn, name):
+            return self.texts_from_rows(*sql.get_views_texts(conn, self.schema, name)).get(name)
+
+        def recover(conn, name):
+            return self.texts_from_rows(*sql.get_views_texts(conn, self.schema, name, lossy=True)).get(name)
+
+        def placeholder(error):
+            return ViewText(self.source_placeholder(error), None, {})
+
+        return await self.fetch_sources('view', bulk, names, single, recover, placeholder)
+
+    def convert_columns(self, columns, descriptions: dict[str, str]):
         columns = self.read_clob_json(columns) or []
 
         for col in columns:
@@ -34,7 +60,7 @@ class ViewsExporter(Exporter):
             yield ViewColumn(
                 name=col['name'],
                 type=col_type,
-                description=col['description'])
+                description=descriptions.get(col['name']))
 
 
     @staticmethod
@@ -46,6 +72,9 @@ class ViewsExporter(Exporter):
         (cheaper than one DBMS_METADATA.GET_DDL call per view)."""
         if not view.definition:
             return None
+
+        if self.is_source_placeholder(view.definition):
+            return view.definition
 
         full_name = f'"{self.schema}"."{view.name}"'
         column_list = ', '.join(f'"{c.name}"' for c in view.columns)
@@ -62,23 +91,21 @@ class ViewsExporter(Exporter):
         return ddl
 
     async def gather_data(self) -> AsyncGenerator[tuple[ViewSchema, str | None]]:
-        try:
-            views = await self.get_views()
 
-            for view_name, desc, view_sql, columns, dependencies in views:
-                view_columns = [c for c in self.convert_columns(columns)]
-                dependencies = self.convert_dependencies(dependencies)
-                view_sql = self.read_clob_str(view_sql)
+        views = await self.run_query(sql.get_views, self.schema, self.name)
+        texts = await self.get_views_texts()
 
-                view = ViewSchema(
-                    db_schema=self.schema,
-                    name=view_name,
-                    description=desc,
-                    columns=view_columns,
-                    definition=view_sql,
-                    dependencies=dependencies)
+        for view_name, columns, dependencies in views:
+            text = texts.get(view_name) or ViewText('', None, {})
+            if not text.definition:
+                self.warn_no_source('view', view_name, 'exported without definition (no text in all_views: dropped meanwhile?)')
 
-                yield view, self.build_ddl(view)
+            view = ViewSchema(
+                db_schema=self.schema,
+                name=view_name,
+                description=text.description,
+                columns=list(self.convert_columns(columns, text.column_descriptions)),
+                definition=text.definition,
+                dependencies=self.convert_dependencies(dependencies))
 
-        finally:
-            self.cleanup()
+            yield view, self.build_ddl(view)
