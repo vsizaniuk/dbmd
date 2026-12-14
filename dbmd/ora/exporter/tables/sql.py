@@ -222,15 +222,25 @@ class TablesSQL(ExporterSQL):
 
     # CREATE TABLE (with constraints) + standalone indexes + comments.
     # Indexes backing PK/UK constraints are skipped: they are created by the constraint itself.
-    # Objects GET_DDL cannot produce (e.g. SYS_IOT_OVER_* overflow segments) yield null.
-    # The DDL holds comments and defaults verbatim: undecodable bytes in them fail decoding
-    # on the client, and fetch_sources then falls back to one table at a time.
+    # A table GET_DDL cannot find (ORA-31603: SYS_IOT_OVER_* overflow segments, a table dropped
+    # meanwhile) yields null; an index dropped meanwhile is left out. Any other error is raised,
+    # so it reaches fetch_sources: an encoding error (client-side decoding, or ORA-29275 from
+    # GET_DDL itself) falls back to one table at a time, anything else fails the export.
     select_table_ddls = '''
     with
       function table_ddl(p_owner varchar2, p_table varchar2) return clob is
         l_ddl clob;
+        e_not_found exception;
+        pragma exception_init(e_not_found, -31603);
+        e_no_dependent exception;
+        pragma exception_init(e_no_dependent, -31608);
       begin
-        l_ddl := dbms_metadata.get_ddl('TABLE', p_table, p_owner);
+        begin
+          l_ddl := dbms_metadata.get_ddl('TABLE', p_table, p_owner);
+        exception
+          when e_not_found then
+            return null;
+        end;
 
         for i in (select ix.owner, ix.index_name
                     from all_indexes ix
@@ -244,19 +254,22 @@ class TablesSQL(ExporterSQL):
                                         and c.index_name = ix.index_name)
                    order by ix.index_name)
         loop
-          l_ddl := l_ddl || dbms_metadata.get_ddl('INDEX', i.index_name, i.owner);
+          begin
+            l_ddl := l_ddl || dbms_metadata.get_ddl('INDEX', i.index_name, i.owner);
+          exception
+            when e_not_found then
+              null;  -- dropped meanwhile
+          end;
         end loop;
 
         begin
           l_ddl := l_ddl || dbms_metadata.get_dependent_ddl('COMMENT', p_table, p_owner);
         exception
-          when others then null;  -- ORA-31608: table has no comments
+          when e_no_dependent then
+            null;  -- table has no comments
         end;
 
         return l_ddl;
-      exception
-        when others then
-          return null;
       end;
 
     select t.table_name,

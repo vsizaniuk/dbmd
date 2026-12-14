@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
@@ -7,6 +8,11 @@ from dbmd.ora.exporter.serializers import ColumnType
 from dbmd.ora.exporter.tables import sql
 from .serializer import (TableSchema, UniqueConstraint, ForeignKeyReference,
                          ForeignKey, TableTrigger, Index, Column, Partitioning)
+
+logger = logging.getLogger(__name__)
+
+# Overflow segment of an index-organized table: created with its IOT, GET_DDL has no DDL of its own
+IOT_OVERFLOW_PREFIX = 'SYS_IOT_OVER_'
 
 
 @dataclass
@@ -199,4 +205,12 @@ class TablesExporter(Exporter):
                 elif c_type == 'R':
                     table.foreign_keys.append(cons)
 
-            yield table, ddls.get(table_name)
+            ddl = ddls.get(table_name)
+            if ddl is None:
+                if table_name.startswith(IOT_OVERFLOW_PREFIX):
+                    logger.info(f'{self.schema} table {table_name}: no DDL, IOT overflow segment (created with its IOT)')
+                else:
+                    self.warn_no_source('table', table_name,
+                                        'exported without definition (GET_DDL: not found: dropped meanwhile, or not visible?)')
+
+            yield table, ddl
