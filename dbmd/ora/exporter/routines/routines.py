@@ -1,4 +1,3 @@
-import re
 from collections.abc import AsyncGenerator
 from typing import NamedTuple
 
@@ -9,8 +8,10 @@ from dbmd.ora.exporter.routines import sql
 from .serializer import Function, Procedure
 
 
-SIGNATURE_END = re.compile(r'(is|as)\s', re.IGNORECASE)
-SIGNATURE_END_IN_COMMENT = re.compile(r'--.*(is|as)\s')
+# ';' ends a body-less declaration: an aggregate function ('... aggregate using t;')
+SIGNATURE_END = frozenset({'is', 'as', ';'})
+# wrapped source: 'procedure x wrapped' then a line 'a000000'; WRAPPED alone may be an identifier
+WRAPPED, WRAPPED_MARKER = 'wrapped', 'a000000'
 
 
 class RoutineSource(NamedTuple):
@@ -25,13 +26,14 @@ class RoutinesExporter(Exporter):
 
     @classmethod
     def parse_signature(cls, lines: list[str]) -> str:
-        """Lines before the first line with IS / AS outside a comment, or '' if there is none.
-
-        Same rule as the regexp that used to run in SQL, quirks included (no word boundary,
-        comment check is case-sensitive).
-        """
-        return cls.lines_before_first(
-            lines, lambda line: bool(SIGNATURE_END.search(line)) and not SIGNATURE_END_IN_COMMENT.search(line))
+        """Header up to the IS / AS that starts the body, e.g. 'procedure x(a number)', or '' if none is found."""
+        text = ''.join(lines)
+        words = list(cls.top_level_words(text))
+        for k, (pos, word) in enumerate(words):
+            if word in SIGNATURE_END or (
+                    word == WRAPPED and k + 1 < len(words) and words[k + 1][1] == WRAPPED_MARKER):
+                return text[:pos].rstrip()
+        return ''
 
     def build_source(self, lines: list[str]) -> RoutineSource:
         """No lines (object dropped meanwhile, null JSON): no definition, so no .sql file is written."""

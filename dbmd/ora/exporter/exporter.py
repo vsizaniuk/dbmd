@@ -5,7 +5,7 @@ import os
 import aiofiles
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
 from typing import Any
 
 from oracledb import Connection
@@ -156,12 +156,55 @@ class Exporter(ABC):
         logger.warning(f'{self.schema} {object_type} {name}: no source, {detail}')
 
     @staticmethod
-    def lines_before_first(lines: list[str], is_end: Callable[[str], bool]) -> str:
-        """Lines before the first one where is_end(line) holds, or '' if none does (signature parsing)."""
-        for i, line in enumerate(lines):
-            if is_end(line):
-                return ''.join(lines[:i])
-        return ''
+    def top_level_words(text: str) -> Iterator[tuple[int, str]]:
+        """(position, lower-case word) of each PL/SQL word outside parentheses, and ';' as a word.
+
+        For signature parsing. Skipped: -- and /* */ comments, '...' and q'[...]' literals,
+        "quoted" identifiers, and anything in parentheses (e.g. a default of cast(null as number)).
+        Words are identifiers: letters, digits, _ $ #, so p_has or this hold no "as" / "is".
+        """
+        def is_word_char(ch: str) -> bool:
+            return ch.isalnum() or ch in '_$#'
+
+        q_closing = {'[': ']', '(': ')', '{': '}', '<': '>'}
+        i, n, depth = 0, len(text), 0
+        while i < n:
+            ch = text[i]
+            if text.startswith('--', i):
+                end = text.find('\n', i)
+                i = n if end < 0 else end + 1
+            elif text.startswith('/*', i):
+                end = text.find('*/', i + 2)
+                i = n if end < 0 else end + 2
+            elif ch in ('"', "'"):
+                # a doubled '' inside a literal reads as two literals in a row: same result
+                end = text.find(ch, i + 1)
+                i = n if end < 0 else end + 1
+            elif ch == '(':
+                depth += 1
+                i += 1
+            elif ch == ')':
+                depth = max(depth - 1, 0)
+                i += 1
+            elif ch == ';':
+                if depth == 0:
+                    yield i, ';'
+                i += 1
+            elif is_word_char(ch):
+                end = i
+                while end < n and is_word_char(text[end]):
+                    end += 1
+                word = text[i:end].lower()
+                if word in ('q', 'nq') and text.startswith("'", end) and end + 1 < n:
+                    closing = q_closing.get(text[end + 1], text[end + 1]) + "'"
+                    close_at = text.find(closing, end + 2)
+                    i = n if close_at < 0 else close_at + 2
+                    continue
+                if depth == 0:
+                    yield i, word
+                i = end
+            else:
+                i += 1
 
     SOURCE_PLACEHOLDER = '-- Source not exported: encoding error.'
 

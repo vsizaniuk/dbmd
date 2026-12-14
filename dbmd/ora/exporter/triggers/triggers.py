@@ -1,4 +1,3 @@
-import re
 from collections.abc import AsyncGenerator
 from typing import NamedTuple
 
@@ -9,8 +8,11 @@ from dbmd.ora.exporter.triggers import sql
 from .serializer import TriggerDetails
 
 
-# Oracle [[:alpha:]] = letters only: DECLARE / BEGIN not preceded or followed by a letter.
-SIGNATURE_END = re.compile(r'(?<![^\W\d_])(declare|begin)(?![^\W\d_])', re.IGNORECASE)
+# Body of a simple trigger: reserved words, so never a table or column name in the header.
+# A CALL trigger has neither (CALL may be an identifier): no signature, as before.
+SIGNATURE_END = frozenset({'declare', 'begin', ';'})
+# COMPOUND is not reserved either: only COMPOUND TRIGGER starts a body
+COMPOUND, TRIGGER = 'compound', 'trigger'
 
 
 class TriggerSource(NamedTuple):
@@ -30,11 +32,18 @@ class TriggersExporter(Exporter):
 
     @classmethod
     def parse_signature(cls, lines: list[str]) -> str:
-        """Lines before the first line with DECLARE / BEGIN, or '' if there is none (e.g. a CALL trigger).
+        """Header up to the body, e.g. 'TRIGGER x BEFORE UPDATE ON t FOR EACH ROW'.
 
-        Same rule as the regexp that used to run in SQL.
+        The WHEN condition is in parentheses, so a 'begin' in it does not end the header.
+        '' if no body start is found.
         """
-        return cls.lines_before_first(lines, lambda line: bool(SIGNATURE_END.search(line)))
+        text = ''.join(lines)
+        words = list(cls.top_level_words(text))
+        for k, (pos, word) in enumerate(words):
+            if word in SIGNATURE_END or (
+                    word == COMPOUND and k + 1 < len(words) and words[k + 1][1] == TRIGGER):
+                return text[:pos].rstrip()
+        return ''
 
     def build_source(self, lines: list[str]) -> TriggerSource:
         """No lines (object dropped meanwhile, null JSON): no definition, so no .sql file is written."""
