@@ -1,6 +1,10 @@
+import logging
+
 from oracledb import Connection
 
 from dbmd.ora.exporter.sql import ExporterSQL, clob_as_str, replace_bad_bytes
+
+logger = logging.getLogger(__name__)
 
 
 class TablesSQL(ExporterSQL):
@@ -212,11 +216,19 @@ class TablesSQL(ExporterSQL):
        and (:name is null or pt.table_name = :name)
     '''
 
+    # GET_DDL reads session-level transforms only. The session is pooled: the transforms are
+    # set right before select_table_ddls and reset right after, so no other query inherits them.
     set_ddl_transform_params = '''
     begin
       dbms_metadata.set_transform_param(dbms_metadata.session_transform, 'SEGMENT_ATTRIBUTES', false);
       dbms_metadata.set_transform_param(dbms_metadata.session_transform, 'SQLTERMINATOR', true);
       dbms_metadata.set_transform_param(dbms_metadata.session_transform, 'PRETTY', true);
+    end;
+    '''
+
+    reset_ddl_transform_params = '''
+    begin
+      dbms_metadata.set_transform_param(dbms_metadata.session_transform, 'DEFAULT');
     end;
     '''
 
@@ -339,6 +351,12 @@ def get_tables_texts(conn: Connection, schema: str, name: str | None = None, los
         return tuple(result)
 
 
+def _reset_ddl_transform_params(conn: Connection):
+    # a cursor of its own: the query's cursor may have stopped mid fetch
+    with conn.cursor() as cur:
+        TablesSQL.reset_ddl_transform_params.execute(cur)
+
+
 def get_table_ddls(conn: Connection, schema: str, name: str | None = None, lossy: bool = False) -> dict[str, str]:
     """{table: ddl}; tables GET_DDL cannot produce are left out.
 
@@ -348,6 +366,18 @@ def get_table_ddls(conn: Connection, schema: str, name: str | None = None, lossy
     with conn.cursor() as cur:
         cur.outputtypehandler = replace_bad_bytes if lossy else clob_as_str
         TablesSQL.set_ddl_transform_params.execute(cur)
-        TablesSQL.select_table_ddls.execute(cur, {'schema': schema, 'name': name})
+        try:
+            TablesSQL.select_table_ddls.execute(cur, {'schema': schema, 'name': name})
+            rows = cur.fetchall()
+        except Exception:
+            # The query's error is what counts (fetch_sources tells encoding errors by it):
+            # a reset failing on top of it is not raised. After an encoding error the connection
+            # is dropped from the pool anyway.
+            try:
+                _reset_ddl_transform_params(conn)
+            except Exception as reset_error:
+                logger.debug(f'resetting DBMS_METADATA transforms failed: {reset_error}')
+            raise
 
-        return {table: ddl.strip() + '\n' for table, ddl in cur.fetchall() if ddl is not None}
+    _reset_ddl_transform_params(conn)
+    return {table: ddl.strip() + '\n' for table, ddl in rows if ddl is not None}
