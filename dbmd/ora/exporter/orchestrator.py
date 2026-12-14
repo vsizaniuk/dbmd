@@ -28,14 +28,17 @@ class Orchestrator:
         self.packages = PackagesExporter(self.schema)
         self.triggers = TriggersExporter(self.schema)
         self.types = TypesExporter(self.schema)
+        # subdirs of the exporters that raised: the CLI exits non-zero when any did
+        self.failed: list[str] = []
 
-    @staticmethod
-    async def _run(exporter: Exporter, name: str | None = None):
+    async def _run(self, exporter: Exporter, name: str | None = None):
+        """A failure is logged and remembered, not raised: export all carries on with the other exporters."""
         exporter.name = name
         try:
             await exporter.export_md()
         except Exception as e:
             logger.error(f'Export failed for {exporter.subdir}: {e}', exc_info=True)
+            self.failed.append(exporter.subdir)
 
     async def export_index(self):
         logger.info(f'Starting index export for schema: {self.schema}')
@@ -64,7 +67,10 @@ class Orchestrator:
             self.packages, self.triggers, self.types
         ]])
         await self.export_index()
-        logger.info(f'Full export complete for schema: {self.schema}')
+        if self.failed:
+            logger.error(f'Full export for schema {self.schema} complete, failed: {", ".join(self.failed)}')
+        else:
+            logger.info(f'Full export complete for schema: {self.schema}')
 
     async def export_tables(self, name: str | None = None):
         logger.info(f'Starting tables export for schema: {self.schema}')

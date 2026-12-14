@@ -30,6 +30,13 @@ class NestedHelpGroup(click.Group):
                 formatter.write_dl(commands)
 
 
+def run(orchestrator, coro):
+    """Exporter failures are logged as they happen; the exit code says whether any happened."""
+    asyncio.run(coro)
+    if orchestrator.failed:
+        raise click.ClickException(f"export failed for: {', '.join(orchestrator.failed)}")
+
+
 def get_orchestrator(db: str, schema: str):
     module_path = _DB_MODULES.get(db)
     if not module_path:
@@ -59,14 +66,14 @@ def export(ctx):
 @click.pass_context
 def export_all(ctx):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_all())
+    run(orchestrator, orchestrator.export_all())
 
 
 @export.command('index', help='Export schema index')
 @click.pass_context
 def export_index(ctx):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_index())
+    run(orchestrator, orchestrator.export_index())
 
 
 @export.command('tables', help='Export tables')
@@ -74,7 +81,7 @@ def export_index(ctx):
 @click.pass_context
 def export_tables(ctx, name):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_tables(name=name))
+    run(orchestrator, orchestrator.export_tables(name=name))
 
 
 @export.command('views', help='Export views')
@@ -82,7 +89,7 @@ def export_tables(ctx, name):
 @click.pass_context
 def export_views(ctx, name):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_views(name=name))
+    run(orchestrator, orchestrator.export_views(name=name))
 
 
 @export.command('routines', help='Export standalone functions and procedures')
@@ -90,7 +97,7 @@ def export_views(ctx, name):
 @click.pass_context
 def export_routines(ctx, name):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_routines(name=name))
+    run(orchestrator, orchestrator.export_routines(name=name))
 
 
 @export.command('packages', help='Export packages (Oracle only)')
@@ -100,7 +107,7 @@ def export_packages(ctx, name):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
     if not hasattr(orchestrator, 'export_packages'):
         raise click.UsageError(f"'{ctx.obj['db']}' does not support packages")
-    asyncio.run(orchestrator.export_packages(name=name))
+    run(orchestrator, orchestrator.export_packages(name=name))
 
 
 @export.command('triggers', help='Export triggers')
@@ -108,7 +115,7 @@ def export_packages(ctx, name):
 @click.pass_context
 def export_triggers(ctx, name):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_triggers(name=name))
+    run(orchestrator, orchestrator.export_triggers(name=name))
 
 
 @export.command('types', help='Export user-defined types')
@@ -116,7 +123,7 @@ def export_triggers(ctx, name):
 @click.pass_context
 def export_types(ctx, name):
     orchestrator = get_orchestrator(ctx.obj['db'], ctx.obj['schema'])
-    asyncio.run(orchestrator.export_types(name=name))
+    run(orchestrator, orchestrator.export_types(name=name))
 
 
 if __name__ == '__main__':
