@@ -126,5 +126,35 @@ def export_types(ctx, name):
     run(orchestrator, orchestrator.export_types(name=name))
 
 
+
+def _parse_schemas(ctx, param, value):
+    """'GT, PSP' -> ['GT', 'PSP']: as typed (case kept, as for --schema), duplicates dropped."""
+    if value is None:
+        return None
+    schemas = list(dict.fromkeys(s.strip() for s in value.split(',') if s.strip()))
+    if not schemas:
+        raise click.BadParameter('no schemas given')
+    return schemas
+
+
+@cli.command('baseline', help='Export install scripts for schemas (Oracle only)')
+@click.option('--schemas', default=None, callback=_parse_schemas,
+              help='Comma separated schemas, e.g. GT,PSP (defaults to --schema / env var)')
+@click.option('--out', default=None, help='Output dir  [default: ./baseline]')
+@click.pass_context
+def baseline(ctx, schemas, out):
+    if ctx.obj['db'] != 'oracle':
+        raise click.UsageError('baseline is Oracle only')
+
+    # imported here: the Oracle module reads the env and may init the client on import
+    from dbmd.ora.exporter.baseline.baseline import BaselineExporter, DEFAULT_OUT
+    from dbmd.ora.exporter.sql import get_env_or_raise
+
+    if schemas is None:
+        schemas = [ctx.obj['schema'] or get_env_or_raise('ORA_SCHEMA')]
+
+    exporter = BaselineExporter(schemas, out or DEFAULT_OUT)
+    run(exporter, exporter.export())
+
 if __name__ == '__main__':
     cli()

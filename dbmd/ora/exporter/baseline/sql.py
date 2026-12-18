@@ -1,0 +1,194 @@
+import json
+import logging
+from collections.abc import Iterator
+
+from oracledb import Connection, DbObject
+
+from dbmd.ora.exporter.sql import ExporterSQL
+
+logger = logging.getLogger(__name__)
+
+
+class BaselineSQL(ExporterSQL):
+
+    # One SCHEMA_EXPORT handle for all the schemas: every object of them, in the order Data Pump
+    # installs them. Object types go across schemas (types of all schemas, then tables of all, ...),
+    # so cross-schema dependencies are ordered too: FKs after all tables, code after the objects
+    # it depends on, ...
+    # :schema_expr is a SQL expression on the schema name, e.g. IN ('GT','PSP'): see schema_expr().
+    # Runs from the client (here) or PL/SQL only: inside a SQL query it fails with ORA-31623.
+    # The transforms belong to the handle, not the session, so the pooled session is left clean.
+    # Type specific transform params need the object type argument, or ORA-31600.
+    # Constraints: CREATE TABLE without them (all come as CONSTRAINT / REF_CONSTRAINT objects later;
+    # with them, every constraint is created twice). EXPORT (what Data Pump sets) keeps NOT NULL
+    # inline, which CONSTRAINTS false alone drops (and SCHEMA_EXPORT has no objects for them);
+    # it also writes lengths with their semantics (VARCHAR2(100 BYTE)). IOT primary keys stay inline.
+    # EXPORT alone writes virtual columns as placeholders (GENERATED ALWAYS AS (9) VIRTUAL, no type,
+    # no NOT NULL: Data Pump fills them in on import): FORCE_VIRTUAL_COLUMNS writes them in full.
+    # Storage: the tablespace clauses stay (the tablespaces are created first, see select_tablespaces),
+    # the STORAGE(...) sizing of the source goes.
+    open_schema_export = '''
+    declare
+      l_handle    number;
+      l_transform number;
+    begin
+      l_handle := dbms_metadata.open('SCHEMA_EXPORT');
+      dbms_metadata.set_filter(l_handle, 'SCHEMA_EXPR', :schema_expr);
+      -- the users themselves too: CREATE USER, quotas, system / role grants, default roles, ...
+      -- CREATE USER carries the password hash (IDENTIFIED BY VALUES): replaced in post-processing
+      dbms_metadata.set_filter(l_handle, 'INCLUDE_USER', true);
+
+      dbms_metadata.set_parse_item(l_handle, 'OBJECT_TYPE');
+      dbms_metadata.set_parse_item(l_handle, 'SCHEMA');
+      dbms_metadata.set_parse_item(l_handle, 'NAME');
+      dbms_metadata.set_parse_item(l_handle, 'BASE_OBJECT_NAME');
+      -- grants have no SCHEMA item: they belong to the schema of their object
+      -- (comments have neither: see serializer.COMMENT_TARGET)
+      dbms_metadata.set_parse_item(l_handle, 'BASE_OBJECT_SCHEMA');
+
+      l_transform := dbms_metadata.add_transform(l_handle, 'DDL');
+      dbms_metadata.set_transform_param(l_transform, 'SQLTERMINATOR', true);
+      dbms_metadata.set_transform_param(l_transform, 'PRETTY', true);
+      dbms_metadata.set_transform_param(l_transform, 'EXPORT', true, 'TABLE');
+      dbms_metadata.set_transform_param(l_transform, 'FORCE_VIRTUAL_COLUMNS', true, 'TABLE');
+      dbms_metadata.set_transform_param(l_transform, 'CONSTRAINTS', false, 'TABLE');
+      dbms_metadata.set_transform_param(l_transform, 'REF_CONSTRAINTS', false, 'TABLE');
+      dbms_metadata.set_transform_param(l_transform, 'STORAGE', false, 'TABLE');
+      dbms_metadata.set_transform_param(l_transform, 'STORAGE', false, 'INDEX');
+      dbms_metadata.set_transform_param(l_transform, 'STORAGE', false, 'CONSTRAINT');
+      dbms_metadata.set_transform_param(l_transform, 'STORAGE', false, 'CLUSTER');
+
+      :handle := l_handle;
+    end;
+    '''
+
+    # The tablespaces the schemas use (users' defaults and quotas, segments, partition defaults),
+    # except SYSTEM, SYSAUX and undo. USERS / TEMP are not assumed: a PDB from the seed has no USERS;
+    # the DDL creates a tablespace only where missing. Tablespaces are not part of SCHEMA_EXPORT, and their
+    # DDL (datafile paths, sizes) is the source's: dbmd writes its own from these attributes.
+    # dba_* views: covered by SELECT_CATALOG_ROLE (all_* would show only objects with grants).
+    select_tablespaces = '''
+    with schemas as (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$'))),
+    used as (
+      select default_tablespace as ts from dba_users where username in (select name from schemas)
+      union select temporary_tablespace from dba_users where username in (select name from schemas)
+      union select tablespace_name from dba_ts_quotas where username in (select name from schemas)
+      union select tablespace_name from dba_tables where owner in (select name from schemas)
+      union select tablespace_name from dba_indexes where owner in (select name from schemas)
+      union select tablespace_name from dba_lobs where owner in (select name from schemas)
+      union select tablespace_name from dba_clusters where owner in (select name from schemas)
+      union select tablespace_name from dba_tab_partitions where table_owner in (select name from schemas)
+      union select tablespace_name from dba_tab_subpartitions where table_owner in (select name from schemas)
+      union select tablespace_name from dba_ind_partitions where index_owner in (select name from schemas)
+      union select tablespace_name from dba_ind_subpartitions where index_owner in (select name from schemas)
+      union select tablespace_name from dba_lob_partitions where table_owner in (select name from schemas)
+      union select tablespace_name from dba_lob_subpartitions where table_owner in (select name from schemas)
+      union select def_tablespace_name from dba_part_tables where owner in (select name from schemas)
+      union select def_tablespace_name from dba_part_indexes where owner in (select name from schemas)
+      union select def_tablespace_name from dba_part_lobs where table_owner in (select name from schemas)
+    )
+    select t.tablespace_name, t.contents, t.bigfile, t.block_size,
+           (select to_number(value) from v$parameter where name = 'db_block_size') as db_block_size,
+           t.allocation_type, t.next_extent, t.segment_space_management, t.logging, t.force_logging,
+           t.def_tab_compression, t.compress_for, t.encrypted
+      from dba_tablespaces t
+      join used u on u.ts = t.tablespace_name
+     where t.contents != 'UNDO'
+       and t.tablespace_name not in ('SYSTEM', 'SYSAUX')
+     order by t.tablespace_name
+    '''
+
+    # Objects of the schemas that depend on a DB link: invalid after the install, as the links are
+    # written commented out (see postprocess.db_links_commented).
+    select_link_dependencies = '''
+    select d.owner, d.type, d.name, d.referenced_link_name
+      from dba_dependencies d
+     where d.owner in (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$')))
+       and d.referenced_link_name is not null
+     group by d.owner, d.type, d.name, d.referenced_link_name
+     order by 1, 2, 3, 4
+    '''
+
+    close_schema_export = '''
+    begin
+      dbms_metadata.close(:handle);
+    end;
+    '''
+
+
+DDLS_TYPE = 'SYS.KU$_DDLS'
+
+
+def _to_row(ddl: DbObject) -> tuple[str, list[tuple[str, str]]]:
+    """ddl: a SYS.KU$_DDL object (DDLTEXT clob, PARSEDITEMS collection of (ITEM, VALUE, OBJECT_ROW)).
+
+    Read into plain values here: the clob can only be read while the session is held.
+    """
+
+    text = ddl.DDLTEXT.read() if ddl.DDLTEXT is not None else ''
+    items = []
+    if ddl.PARSEDITEMS is not None:
+        items = [(item.ITEM, item.VALUE) for item in ddl.PARSEDITEMS.aslist()]
+
+    return text, items
+
+
+def get_tablespaces(conn: Connection, schemas: list[str]) -> list[tuple]:
+    """Rows of select_tablespaces, column order as there."""
+
+    with conn.cursor() as cur:
+        BaselineSQL.select_tablespaces.execute(cur, {'schemas': json.dumps(schemas)})
+        return cur.fetchall()
+
+
+def get_link_dependencies(conn: Connection, schemas: list[str]) -> list[tuple[str, str, str, str]]:
+    """[(owner, type, name, db link)]"""
+
+    with conn.cursor() as cur:
+        BaselineSQL.select_link_dependencies.execute(cur, {'schemas': json.dumps(schemas)})
+        return cur.fetchall()
+
+
+def schema_expr(schemas: list[str]) -> str:
+    """IN ('A','B'): the SCHEMA_EXPR filter. Names go in as string literals, quotes doubled."""
+
+    if not schemas:
+        raise ValueError('no schemas given')
+
+    literals = ','.join("'" + schema.replace("'", "''") + "'" for schema in schemas)
+    return f'IN ({literals})'
+
+
+def fetch_schemas(conn: Connection, schemas: list[str]) -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    """(ddl text, [(parse item, value)]) for every DDL statement of the schemas, in install order.
+
+    The handle lives in the session: conn must stay acquired until the iterator is exhausted
+    or closed (the handle is closed then, in finally).
+    """
+
+    ddls_type = conn.gettype(DDLS_TYPE)
+
+    with conn.cursor() as cur:
+        handle_var = cur.var(int)
+        BaselineSQL.open_schema_export.execute(cur, {'schema_expr': schema_expr(schemas), 'handle': handle_var})
+        handle = handle_var.getvalue()
+
+        fetched = False
+        try:
+            while True:
+                ddls = cur.callfunc('dbms_metadata.fetch_ddl', ddls_type, [handle])
+                if ddls is None:  # all objects fetched
+                    break
+                # an object can produce no DDL: an empty collection, nothing to yield
+                for ddl in ddls.aslist():
+                    yield _to_row(ddl)
+            fetched = True
+        finally:
+            try:
+                BaselineSQL.close_schema_export.execute(cur, {'handle': handle})
+            except Exception as close_error:
+                if fetched:
+                    raise
+                # The fetch error (or GeneratorExit, when the caller stops early) is what counts:
+                # a close failing on top of it is not raised.
+                logger.debug(f'closing DBMS_METADATA handle failed: {close_error}')

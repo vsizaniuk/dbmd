@@ -1,0 +1,213 @@
+import asyncio
+import logging
+import os
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+
+from dbmd.ora.exporter.sql import connect
+
+from . import sql
+from .postprocess import postprocess
+from .serializer import DDLStatement, DATABASE_DIR, Tablespace
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_OUT = os.path.join('.', 'baseline')
+INSTALL_FILE = 'install.sql'
+# files this exporter writes into a schema dir: only these are removed before a new run
+PHASE_FILE = re.compile(r'^\d{3}_[a-z0-9_]+\.sql$')
+
+
+@dataclass
+class Phase:
+    """A run of statements of one object type and one schema in Oracle's stream.
+
+    A new phase starts wherever the object type or the schema changes, so installing the phases
+    in order is exactly Oracle's order, across schemas too (a type of one schema can sit between
+    two types of another that depend on it).
+    """
+    number: int
+    object_type: str
+    schema: str
+    statements: list[DDLStatement] = field(default_factory=list)
+
+    @classmethod
+    def split(cls, statements: list[DDLStatement]) -> list['Phase']:
+        phases: list[Phase] = []
+        for stmt in statements:
+            last = phases[-1] if phases else None
+            if last is None or (last.object_type, last.schema) != (stmt.object_type, stmt.schema_dir):
+                phases.append(cls(number=len(phases) + 1, object_type=stmt.object_type, schema=stmt.schema_dir))
+            phases[-1].statements.append(stmt)
+        return phases
+
+    def file_name(self) -> str:
+        slug = re.sub(r'[^a-z0-9]+', '_', self.object_type.lower()).strip('_') or 'unknown'
+        return f'{self.number:03d}_{slug}.sql'
+
+    def path(self) -> str:
+        """Relative to the output dir: <SCHEMA>/<NNN>_<object type>.sql"""
+        return f'{self.schema}/{self.file_name()}'
+
+    def render(self) -> str:
+        """A header, then the statements separated by a blank line.
+
+        A schema's phase starts by making that schema the current one: scheduler and queue calls
+        (create_job('"JOB"', ...), IMPORT_QUEUE_TABLE('TAB', ...)) name their objects without a schema,
+        as Data Pump import sets the current schema. Without it, they'd be created in the installing
+        user's schema. Database level phases (DATABASE_DIR) name everything themselves.
+        """
+
+        header = f'-- {self.schema}: {self.object_type} (phase {self.number:03d})\n'
+        if self.schema != DATABASE_DIR:
+            header += f'\nALTER SESSION SET CURRENT_SCHEMA = "{self.schema}";\n'
+        body = '\n\n'.join(stmt.ddl for stmt in self.statements)
+        return f'{header}\n{body}\n'
+
+
+class BaselineExporter:
+    """Install scripts for the schemas, from one DBMS_METADATA SCHEMA_EXPORT handle.
+
+    Output (out defaults to ./baseline):
+      <out>/<SCHEMA>/<NNN>_<object type>.sql   one file per schema per phase
+      <out>/install.sql                        runs them in Oracle's order
+    Everything is fetched before anything is written: a failed fetch leaves the previous output as it is.
+    """
+
+    def __init__(self, schemas: list[str], out: str = DEFAULT_OUT):
+        if not schemas:
+            raise ValueError('no schemas given')
+        self.schemas = schemas
+        self.out = out
+        self.pool = connect()
+        # the CLI exits non-zero when this is not empty (see cli.run)
+        self.failed: list[str] = []
+
+    def fetch(self) -> list[DDLStatement]:
+        """The tablespaces the schemas use, then the SCHEMA_EXPORT stream.
+
+        The connection is held for the whole fetch: the DBMS_METADATA handle lives in its session.
+
+        After an error it is dropped, not released: the fetch may have stopped mid way, and the handle
+        may be left open if closing it failed too.
+        """
+
+        conn = self.pool.acquire()
+        try:
+            tablespaces = [Tablespace.from_row(row) for row in sql.get_tablespaces(conn, self.schemas)]
+            link_dependencies = sql.get_link_dependencies(conn, self.schemas)
+            statements = [DDLStatement.from_row(row) for row in sql.fetch_schemas(conn, self.schemas)]
+        except Exception:
+            self.pool.drop(conn)
+            raise
+        self.pool.release(conn)
+
+        for owner, object_type, name, db_link in link_dependencies:
+            # code / views: invalid after the install; a materialized view fails, which stops the install
+            logger.warning(f'{owner} {object_type} {name}: uses DB link {db_link}, which is not created: '
+                           f'{"fails the install" if object_type == "MATERIALIZED VIEW" else "invalid after the install"}')
+
+        for tablespace in tablespaces:
+            for warning in tablespace.warnings():
+                logger.warning(f'tablespace {tablespace.name}: {warning}')
+
+        # first: users, quotas and segments need them
+        return [tablespace.to_statement() for tablespace in tablespaces] + statements
+
+    def log_counts(self, statements: list[DDLStatement]) -> list[str]:
+        """Logs the statements per schema and object type; returns the schemas asked for that have none."""
+
+        # schema -> object type -> number of statements
+        counts: dict[str, Counter] = {schema: Counter() for schema in self.schemas}
+        for stmt in statements:
+            counts.setdefault(stmt.schema_dir, Counter())[stmt.object_type] += 1
+
+        for schema, type_counts in counts.items():
+            if schema not in self.schemas and schema != DATABASE_DIR:
+                logger.warning(f'{schema}: statements of a schema not asked for')
+
+            if not type_counts:
+                logger.warning(f'{schema}: nothing fetched (schema missing, or not visible to this user?)')
+                continue
+
+            summary = ', '.join(f'{object_type} {count}' for object_type, count in sorted(type_counts.items()))
+            logger.info(f'{schema}: {type_counts.total()} statements: {summary}')
+
+        return [schema for schema in self.schemas if not counts[schema]]
+
+    def clear(self, schema_dirs: set[str]):
+        """Removes what a previous run wrote: install.sql and the phase files, nothing else."""
+
+        install = os.path.join(self.out, INSTALL_FILE)
+        if os.path.isfile(install):
+            os.remove(install)
+
+        for schema in schema_dirs:
+            path = os.path.join(self.out, schema)
+            if not os.path.isdir(path):
+                continue
+            for name in os.listdir(path):
+                if PHASE_FILE.match(name):
+                    os.remove(os.path.join(path, name))
+
+    def render_install(self, phases: list[Phase]) -> str:
+        """install.sql: the phase files in Oracle's order, then the recompile."""
+
+        lines = [
+            '-- Installs the baseline: the phase files in Oracle\'s order, then recompiles invalid code.',
+            f'-- Schemas: {", ".join(self.schemas)}',
+            '',
+            'set define off',
+            # a blank line inside a statement (view text, comments) must not end it
+            'set sqlblanklines on',
+            # a line holding only '.' inside a statement (PL/SQL, view text) must not end it
+            'set blockterminator off',
+            'whenever sqlerror exit failure rollback',
+            '',
+        ]
+        for phase in phases:
+            lines.append(f'@@{phase.path()}')
+        lines += [
+            '',
+            # views (FORCE) and PL/SQL can be created invalid when what they use comes later
+            'whenever sqlerror continue',
+        ]
+        for schema in self.schemas:
+            lines.append(f"exec dbms_utility.compile_schema(schema => '{schema}', compile_all => false)")
+
+        return '\n'.join(lines) + '\n'
+
+    def write(self, phases: list[Phase]):
+        schema_dirs = set(self.schemas) | {phase.schema for phase in phases}
+        self.clear(schema_dirs)
+
+        for phase in phases:
+            os.makedirs(os.path.join(self.out, phase.schema), exist_ok=True)
+            with open(os.path.join(self.out, phase.path()), 'w', encoding='utf-8', newline='\n') as f:
+                f.write(phase.render())
+
+        os.makedirs(self.out, exist_ok=True)
+        with open(os.path.join(self.out, INSTALL_FILE), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(self.render_install(phases))
+
+    async def export(self):
+        """A failure is logged and remembered (self.failed), not raised: same contract as the md orchestrator."""
+
+        logger.info(f'Starting baseline export for schemas: {", ".join(self.schemas)}')
+        try:
+            statements = await asyncio.to_thread(self.fetch)
+            empty = self.log_counts(statements)  # as fetched, before the rules drop anything
+            if empty:
+                # a typo, a lowercase name, or no privileges: not a baseline to write
+                raise ValueError(f'nothing fetched for: {", ".join(empty)}')
+            statements = postprocess(statements)
+            phases = Phase.split(statements)
+            await asyncio.to_thread(self.write, phases)
+        except Exception as e:
+            logger.error(f'Baseline export failed: {e}', exc_info=True)
+            self.failed.append('baseline')
+            return
+
+        logger.info(f'Baseline export complete: {len(statements)} statements, {len(phases)} phases, '
+                    f'written to {self.out}')
