@@ -16,7 +16,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_OUT = os.path.join('.', 'baseline')
 INSTALL_FILE = 'install.sql'
 # files this exporter writes into a schema dir: only these are removed before a new run
-PHASE_FILE = re.compile(r'^\d{3}_[a-z0-9_]+\.sql$')
+# (numbered from 001; past 999 the number gets a 4th digit)
+PHASE_FILE = re.compile(r'^\d{3,}_[a-z0-9_]+\.sql$')
+# install.sql prints this before each phase file it runs, so a failing file is named in the output
+PROGRESS = 'prompt == '
 
 
 @dataclass
@@ -167,14 +170,18 @@ class BaselineExporter:
             '',
         ]
         for phase in phases:
+            lines.append(f'{PROGRESS}{phase.path()}')
             lines.append(f'@@{phase.path()}')
         lines += [
             '',
+            f'{PROGRESS}recompile',
             # views (FORCE) and PL/SQL can be created invalid when what they use comes later
             'whenever sqlerror continue',
         ]
         for schema in self.schemas:
             lines.append(f"exec dbms_utility.compile_schema(schema => '{schema}', compile_all => false)")
+        # a log that doesn't end with it: the install stopped early
+        lines.append(f'{PROGRESS}done')
 
         return '\n'.join(lines) + '\n'
 
