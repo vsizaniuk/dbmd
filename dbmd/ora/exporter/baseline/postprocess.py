@@ -21,6 +21,7 @@ USER = 'USER'
 # scheduler jobs, programs, schedules, ...
 PROCOBJ = 'PROCOBJ'
 DB_LINK = 'DB_LINK'
+DEFAULT_ROLE = 'DEFAULT_ROLE'
 
 PASSWORD_HASH = re.compile(r"IDENTIFIED\s+BY\s+VALUES\s+'[^']*'", re.IGNORECASE)
 NO_AUTHENTICATION = 'NO AUTHENTICATION'
@@ -83,6 +84,25 @@ def db_links_commented(statements: list[DDLStatement]) -> list[DDLStatement]:
     return result
 
 
+# DBMS_METADATA can write DEFAULT ROLE ALL EXCEPT NONE (seen for users once set to ALL EXCEPT <role>
+# whose role was revoked later). EXCEPT takes a role list, so NONE is read as a role name and the
+# statement fails; the dictionary has every granted role as a default role, i.e. ALL.
+# A real ALL EXCEPT <roles> list is left as it is.
+DEFAULT_ROLE_ALL_EXCEPT_NONE = re.compile(r'DEFAULT\s+ROLE\s+ALL\s+EXCEPT\s+NONE\b', re.IGNORECASE)
+
+
+def default_roles_all(statements: list[DDLStatement]) -> list[DDLStatement]:
+    """ALTER USER ... DEFAULT ROLE ALL EXCEPT NONE -> ALTER USER ... DEFAULT ROLE ALL"""
+
+    result = []
+    for stmt in statements:
+        if stmt.object_type == DEFAULT_ROLE and DEFAULT_ROLE_ALL_EXCEPT_NONE.search(stmt.ddl):
+            stmt = stmt.model_copy(update={'ddl': DEFAULT_ROLE_ALL_EXCEPT_NONE.sub('DEFAULT ROLE ALL', stmt.ddl)})
+            logger.info(f'{stmt.describe()}: DEFAULT ROLE ALL EXCEPT NONE -> DEFAULT ROLE ALL')
+        result.append(stmt)
+    return result
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -96,5 +116,6 @@ def postprocess(statements: list[DDLStatement]) -> list[DDLStatement]:
     statements = users_without_password(statements)
     statements = jobs_disabled(statements)
     statements = db_links_commented(statements)
+    statements = default_roles_all(statements)
     check_no_password_hashes(statements)
     return statements
