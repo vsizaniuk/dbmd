@@ -128,7 +128,7 @@ def export_types(ctx, name):
 
 
 def _parse_schemas(ctx, param, value):
-    """'GT, PSP' -> ['GT', 'PSP']: as typed (case kept, as for --schema), duplicates dropped."""
+    """'APP, CORE' -> ['APP', 'CORE']: as typed (case kept, as for --schema), duplicates dropped."""
     if value is None:
         return None
     schemas = list(dict.fromkeys(s.strip() for s in value.split(',') if s.strip()))
@@ -139,7 +139,7 @@ def _parse_schemas(ctx, param, value):
 
 @cli.command('baseline', help='Export install scripts for schemas (Oracle only)')
 @click.option('--schemas', default=None, callback=_parse_schemas,
-              help='Comma separated schemas, e.g. GT,PSP (defaults to --schema / env var)')
+              help='Comma separated schemas, e.g. APP,CORE (defaults to --schema / env var)')
 @click.option('--out', default=None, help='Output dir  [default: ./baseline]')
 @click.pass_context
 def baseline(ctx, schemas, out):

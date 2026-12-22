@@ -15,7 +15,7 @@ class BaselineSQL(ExporterSQL):
     # installs them. Object types go across schemas (types of all schemas, then tables of all, ...),
     # so cross-schema dependencies are ordered too: FKs after all tables, code after the objects
     # it depends on, ...
-    # :schema_expr is a SQL expression on the schema name, e.g. IN ('GT','PSP'): see schema_expr().
+    # :schema_expr is a SQL expression on the schema name, e.g. IN ('APP','CORE'): see schema_expr().
     # Runs from the client (here) or PL/SQL only: inside a SQL query it fails with ORA-31623.
     # The transforms belong to the handle, not the session, so the pooled session is left clean.
     # Type specific transform params need the object type argument, or ORA-31600.

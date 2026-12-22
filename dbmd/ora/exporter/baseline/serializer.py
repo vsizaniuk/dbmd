@@ -34,7 +34,7 @@ class DDLStatement(BaseModel):
         return self.db_schema or self.base_object_schema or DATABASE_DIR
 
     def describe(self) -> str:
-        """For logs: schema dir, object type and name, e.g. 'GT CONSTRAINT FK_TRN'."""
+        """For logs: schema dir, object type and name, e.g. 'APP CONSTRAINT FK_ORDER'."""
         return f'{self.schema_dir} {self.object_type} {self.name or ""}'.rstrip()
 
     @classmethod
