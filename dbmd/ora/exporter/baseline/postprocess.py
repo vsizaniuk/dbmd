@@ -9,7 +9,7 @@ import logging
 import re
 from collections import Counter
 
-from .serializer import DDLStatement, QueueTable
+from .serializer import DATABASE_DIR, DDLStatement, QueueTable
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,24 @@ PASSWORD_HASH = re.compile(r"IDENTIFIED\s+BY\s+VALUES\s+'[^']*'", re.IGNORECASE)
 NO_AUTHENTICATION = 'NO AUTHENTICATION'
 # DB links come as IDENTIFIED BY VALUES ':1': a bind placeholder, not a hash (commented out by db_links_commented)
 HASH_LEFT = re.compile(r"IDENTIFIED\s+BY\s+VALUES\s+'(?!:1')", re.IGNORECASE)
+
+
+def other_owners_dropped(statements: list[DDLStatement], schemas: list[str]) -> list[DDLStatement]:
+    """Drops what users outside the export own: SCHEMA_EXPORT includes objects others created on the
+    schemas' tables (an index, a trigger). Their owner isn't created by the install, so neither can they
+    be (and the phase would set CURRENT_SCHEMA to a missing user). Export their owner too to keep them."""
+
+    exported = set(schemas) | {DATABASE_DIR}
+    kept = []
+    for stmt in statements:
+        if stmt.schema_dir not in exported:
+            on = ''
+            if stmt.base_object_name:
+                on = f' on {stmt.base_object_schema or stmt.schema_dir}.{stmt.base_object_name}'
+            logger.warning(f'{stmt.describe()}{on}: owner not exported, dropped')
+            continue
+        kept.append(stmt)
+    return kept
 
 
 def drop_object_types(statements: list[DDLStatement], object_types: set[str]) -> list[DDLStatement]:
@@ -493,8 +511,9 @@ def known_grantees(statements: list[DDLStatement], oracle_maintained: set[str]) 
     return grantees
 
 
-def postprocess(statements: list[DDLStatement], oracle_maintained: set[str],
+def postprocess(statements: list[DDLStatement], schemas: list[str], oracle_maintained: set[str],
                 queue_tables: list[QueueTable] | None = None) -> list[DDLStatement]:
+    statements = other_owners_dropped(statements, schemas)
     statements = drop_object_types(statements, {PROCACT_SYSTEM, PASSWORD_HISTORY})
     statements = users_without_password(statements)
     statements = jobs_disabled(statements)

@@ -181,6 +181,14 @@ class BaselineExporter:
 
         return [schema for schema in self.schemas if not counts[schema] and schema not in users]
 
+    def check_phase_schemas(self, phases: list[Phase]):
+        """Every phase is of an exported schema or DATABASE_DIR: install.sql never makes a user it
+        doesn't create the current schema (postprocess.other_owners_dropped sees to it)."""
+
+        unknown = sorted({phase.schema for phase in phases} - set(self.schemas) - {DATABASE_DIR})
+        if unknown:
+            raise ValueError(f'phases of schemas not exported: {", ".join(unknown)}')
+
     def clear(self, schema_dirs: set[str]):
         """Removes what a previous run wrote: install.sql and the phase files, nothing else."""
 
@@ -253,8 +261,9 @@ class BaselineExporter:
             if empty:
                 # a typo, a lowercase name, or no privileges: not a baseline to write
                 raise ValueError(f'nothing fetched for: {", ".join(empty)}')
-            statements = postprocess(statements, self.oracle_maintained, self.queue_tables)
+            statements = postprocess(statements, self.schemas, self.oracle_maintained, self.queue_tables)
             phases = Phase.split(statements)
+            self.check_phase_schemas(phases)
             await asyncio.to_thread(self.write, phases)
         except Exception as e:
             logger.error(f'Baseline export failed: {e}', exc_info=True)
