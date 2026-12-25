@@ -306,6 +306,42 @@ def interval_partitions_dropped(statements: list[DDLStatement]) -> list[DDLState
     return result
 
 
+# A query with PL/SQL declarations (CREATE VIEW ... AS WITH FUNCTION f ...): SQL*Plus reads it as a
+# PL/SQL block, which ends at a '/' line only. With the ';' DBMS_METADATA ends it with, the statement
+# stays open and SQL*Plus sends the following statements with it (ORA-03405).
+# (view text is kept as written: comments can sit between the words)
+_GAP = r'(?:\s|--[^\n]*\n|/\*.*?\*/)+'
+PLSQL_WITH = re.compile(rf'\bAS{_GAP}WITH{_GAP}(?:FUNCTION|PROCEDURE)\b', re.IGNORECASE | re.DOTALL)
+PLSQL_WITH_TYPES = {'VIEW', 'MATERIALIZED_VIEW'}
+# the statement's own terminator: '/' on a line by itself, at column 1 (some come indented: '  /')
+LAST_LINE_SLASH = re.compile(r'\n[ \t]*/[ \t]*$')
+# a ';' before that '/': in PL/SQL mode SQL*Plus sends it to the server, which rejects it in a query
+SEMICOLON_THEN_SLASH = re.compile(r';\s*\n[ \t]*/[ \t]*$')
+
+
+def sqlplus_terminators(statements: list[DDLStatement]) -> list[DDLStatement]:
+    """Every statement ends the way SQL*Plus needs: a query with PL/SQL declarations with a '/' line
+    instead of ';', a '/' terminator at column 1."""
+
+    result = []
+    for stmt in statements:
+        ddl = stmt.ddl
+        if stmt.object_type in PLSQL_WITH_TYPES and PLSQL_WITH.search(ddl):
+            if SEMICOLON_THEN_SLASH.search(ddl):
+                ddl = SEMICOLON_THEN_SLASH.sub('\n/', ddl)
+                logger.info(f'{stmt.describe()}: PL/SQL declarations, ";" before "/" removed')
+            elif not LAST_LINE_SLASH.search(ddl):
+                if not ddl.endswith(';'):
+                    raise ValueError(f'{stmt.describe()}: PL/SQL declarations, but no ";" at the end to replace')
+                ddl = ddl[:-1].rstrip() + '\n/'
+                logger.info(f'{stmt.describe()}: PL/SQL declarations, ends with "/"')
+        ddl = LAST_LINE_SLASH.sub('\n/', ddl)
+        if ddl != stmt.ddl:
+            stmt = stmt.model_copy(update={'ddl': ddl})
+        result.append(stmt)
+    return result
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -331,6 +367,7 @@ def postprocess(statements: list[DDLStatement], oracle_maintained: set[str]) -> 
     statements = db_links_commented(statements)
     statements = default_roles_all(statements)
     statements = interval_partitions_dropped(statements)
+    statements = sqlplus_terminators(statements)
     statements = grants_to_known_grantees(statements, known_grantees(statements, oracle_maintained))
     check_no_password_hashes(statements)
     return statements
