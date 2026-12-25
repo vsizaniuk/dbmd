@@ -495,8 +495,10 @@ def queue_tables_created(statements: list[DDLStatement], queue_tables: list[Queu
 
 # A GRANT on a view compiles it, and a view (created FORCE) can't compile yet when its owner still
 # lacks a grant on another schema's view that comes later in the stream (ORA-04063). Such a grant is
-# deferred: it doesn't stop the install, and VIEW_GRANT_RETRY, after the recompile, grants every view
-# grant again until nothing changes; it fails the install with what's left.
+# deferred: it doesn't stop the install, and VIEW_GRANT_RETRY, the stream's last statement (before the
+# recompile, which then sees every grant), grants every view grant again until nothing changes. A view
+# still invalid then (it uses a skipped grant, a database link not created) is reported, not granted;
+# any other error fails the install.
 VIEW_GRANT_RETRY = 'VIEW_GRANT_RETRY'
 
 
@@ -516,8 +518,8 @@ def deferred_grant(grant: str) -> str:
 
 
 def view_grant_retry(grants: list[str]) -> str:
-    """Grants every view grant in passes until a pass grants nothing new (GRANT is idempotent);
-    raises with what's left and why."""
+    """Grants every view grant in passes until a pass grants nothing new (GRANT is idempotent).
+    What's left on ORA-04063 (the view has errors) is printed as not granted; anything else raises."""
 
     items = ',\n    '.join(sql_literal(grant) for grant in grants)
     return ("declare\n"
@@ -525,11 +527,15 @@ def view_grant_retry(grants: list[str]) -> str:
             f"  l_grants  t_grants := t_grants(\n    {items});\n"
             "  l_granted pls_integer;\n"
             "  l_left    pls_integer;\n"
+            "  l_failed  pls_integer;\n"
+            "  l_invalid varchar2(32767);\n"
             "  l_errors  varchar2(32767);\n"
             "begin\n"
             "  loop\n"
             "    l_granted := 0;\n"
             "    l_left := 0;\n"
+            "    l_failed := 0;\n"
+            "    l_invalid := null;\n"
             "    l_errors := null;\n"
             "    for i in 1 .. l_grants.count loop\n"
             "      if l_grants(i) is not null then\n"
@@ -540,16 +546,24 @@ def view_grant_retry(grants: list[str]) -> str:
             "        exception\n"
             "          when others then\n"
             "            l_left := l_left + 1;\n"
-            "            l_errors := substr(l_errors || chr(10) || l_grants(i) || ': ' || sqlerrm, 1, 32000);\n"
+            "            if sqlcode = -4063 then\n"
+            "              l_invalid := substr(l_invalid || chr(10) || '  ' || l_grants(i), 1, 32000);\n"
+            "            else\n"
+            "              l_failed := l_failed + 1;\n"
+            "              l_errors := substr(l_errors || chr(10) || l_grants(i) || ': ' || sqlerrm, 1, 32000);\n"
+            "            end if;\n"
             "        end;\n"
             "      end if;\n"
             "    end loop;\n"
             "    dbms_output.put_line('view grants: ' || l_granted || ' granted, ' || l_left || ' left');\n"
             "    exit when l_left = 0 or l_granted = 0;\n"
             "  end loop;\n"
-            "  if l_left > 0 then\n"
+            "  if l_invalid is not null then\n"
+            "    dbms_output.put_line('not granted, view invalid:' || l_invalid);\n"
+            "  end if;\n"
+            "  if l_failed > 0 then\n"
             "    dbms_output.put_line('view grants failed:' || l_errors);\n"
-            "    raise_application_error(-20001, l_left || ' view grants failed:' || substr(l_errors, 1, 1900));\n"
+            "    raise_application_error(-20001, l_failed || ' view grants failed:' || substr(l_errors, 1, 1900));\n"
             "  end if;\n"
             "end;\n"
             "/")

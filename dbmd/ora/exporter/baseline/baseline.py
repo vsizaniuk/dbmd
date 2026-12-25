@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from dbmd.ora.exporter.sql import connect
 
 from . import sql
-from .postprocess import USER, VIEW_GRANT_RETRY, postprocess
+from .postprocess import USER, postprocess
 from .serializer import DDLStatement, DATABASE_DIR, QueueTable, ReceivedGrant, Role, Tablespace
 
 logger = logging.getLogger(__name__)
@@ -147,6 +147,8 @@ class BaselineExporter:
         for role in roles:
             result += role.system_grant_statements()
 
+        if not received:
+            return result + statements
         at = self.after_users(statements)
         return result + statements[:at] + received + statements[at:]
 
@@ -261,11 +263,7 @@ class BaselineExporter:
             'whenever sqlerror exit failure rollback',
             '',
         ]
-        # the view grant retry runs after the recompile (see postprocess.view_grants_deferred)
-        retries = [phase for phase in phases if phase.object_type == VIEW_GRANT_RETRY]
         for phase in phases:
-            if phase.object_type == VIEW_GRANT_RETRY:
-                continue
             lines.append(f'{PROGRESS}{phase.path()}')
             lines.append(f'@@{phase.path()}')
         lines += [
@@ -279,11 +277,6 @@ class BaselineExporter:
         for schema in self.schemas:
             if schema in schemas_with_phases:
                 lines.append(f"exec dbms_utility.compile_schema(schema => '{schema}', compile_all => false)")
-        if retries:
-            lines += ['', 'whenever sqlerror exit failure rollback']
-            for phase in retries:
-                lines.append(f'{PROGRESS}{phase.path()}')
-                lines.append(f'@@{phase.path()}')
         # a log that doesn't end with it: the install stopped early
         lines.append(f'{PROGRESS}done')
 
