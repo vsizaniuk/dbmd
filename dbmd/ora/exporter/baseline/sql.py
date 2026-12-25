@@ -109,6 +109,49 @@ class BaselineSQL(ExporterSQL):
      order by 1, 2, 3, 4
     '''
 
+    # The roles SCHEMA_EXPORT doesn't create but the install needs: roles the schemas' objects are
+    # granted to (table and column grants), roles granted to the schemas, and the roles granted to
+    # those, all the way down. Oracle-maintained roles exist on every instance and are left out.
+    # With how each is identified (the package of an application role), and the number of grants it
+    # has on objects outside the schemas: SCHEMA_EXPORT writes grants on the schemas' objects only.
+    select_roles = '''
+    with schemas as (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$'))),
+    direct as (
+      select grantee as role from dba_tab_privs where owner in (select name from schemas)
+      union select grantee from dba_col_privs where owner in (select name from schemas)
+      union select granted_role from dba_role_privs where grantee in (select name from schemas)
+    ),
+    tree (role) as (
+      select role from direct
+      union all
+      select p.granted_role from dba_role_privs p join tree t on p.grantee = t.role
+    )
+    select r.role, r.authentication_type, a.schema, a.package,
+           (select count(*) from dba_tab_privs p
+             where p.grantee = r.role and p.owner not in (select name from schemas))
+           + (select count(*) from dba_col_privs p
+             where p.grantee = r.role and p.owner not in (select name from schemas)) as outside_grants
+      from dba_roles r
+      left join dba_application_roles a on a.role = r.role
+     where r.role in (select role from tree)
+       and r.oracle_maintained = 'N'
+     order by r.role
+    '''
+
+    # What the roles get themselves: other roles (ROLE) and system privileges (SYSTEM).
+    # Their object grants come with the objects (SCHEMA_EXPORT).
+    select_role_privileges = '''
+    with roles as (select name from json_table(:roles, '$[*]' columns (name varchar2(128) path '$')))
+    select grantee, 'ROLE' as kind, granted_role as privilege, admin_option
+      from dba_role_privs
+     where grantee in (select name from roles)
+    union all
+    select grantee, 'SYSTEM', privilege, admin_option
+      from dba_sys_privs
+     where grantee in (select name from roles)
+     order by 1, 2, 3
+    '''
+
     close_schema_export = '''
     begin
       dbms_metadata.close(:handle);
@@ -146,6 +189,22 @@ def get_link_dependencies(conn: Connection, schemas: list[str]) -> list[tuple[st
 
     with conn.cursor() as cur:
         BaselineSQL.select_link_dependencies.execute(cur, {'schemas': json.dumps(schemas)})
+        return cur.fetchall()
+
+
+def get_roles(conn: Connection, schemas: list[str]) -> list[tuple[str, str, str | None, str | None, int]]:
+    """[(role, authentication type, package schema, package, grants on objects outside the schemas)]"""
+    with conn.cursor() as cur:
+        BaselineSQL.select_roles.execute(cur, {'schemas': json.dumps(schemas)})
+        return cur.fetchall()
+
+
+def get_role_privileges(conn: Connection, roles: list[str]) -> list[tuple[str, str, str, str]]:
+    """[(role, 'ROLE' | 'SYSTEM', granted role or system privilege, admin option YES / NO)]"""
+    if not roles:
+        return []
+    with conn.cursor() as cur:
+        BaselineSQL.select_role_privileges.execute(cur, {'roles': json.dumps(roles)})
         return cur.fetchall()
 
 

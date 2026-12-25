@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from dbmd.ora.exporter.sql import connect
 
 from . import sql
-from .postprocess import postprocess
-from .serializer import DDLStatement, DATABASE_DIR, Tablespace
+from .postprocess import USER, postprocess
+from .serializer import DDLStatement, DATABASE_DIR, Role, Tablespace
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ class BaselineExporter:
         self.failed: list[str] = []
 
     def fetch(self) -> list[DDLStatement]:
-        """The tablespaces the schemas use, then the SCHEMA_EXPORT stream.
+        """The tablespaces the schemas use, the roles they need, then the SCHEMA_EXPORT stream.
 
         The connection is held for the whole fetch: the DBMS_METADATA handle lives in its session.
 
@@ -99,6 +99,8 @@ class BaselineExporter:
         conn = self.pool.acquire()
         try:
             tablespaces = [Tablespace.from_row(row) for row in sql.get_tablespaces(conn, self.schemas)]
+            role_rows = sql.get_roles(conn, self.schemas)
+            role_privileges = sql.get_role_privileges(conn, [row[0] for row in role_rows])
             link_dependencies = sql.get_link_dependencies(conn, self.schemas)
             statements = [DDLStatement.from_row(row) for row in sql.fetch_schemas(conn, self.schemas)]
         except Exception:
@@ -115,29 +117,59 @@ class BaselineExporter:
             for warning in tablespace.warnings():
                 logger.warning(f'tablespace {tablespace.name}: {warning}')
 
-        # first: users, quotas and segments need them
-        return [tablespace.to_statement() for tablespace in tablespaces] + statements
+        roles = Role.from_rows(role_rows, role_privileges)
+        protected = [role.name for role in roles if role.password_protected]
+        if protected:
+            # created without its password, the role would be enabled for whoever is granted it
+            raise ValueError(f'password protected roles, their password can\'t be exported: {", ".join(protected)}')
+        for role in roles:
+            for warning in role.warnings():
+                logger.warning(f'role {role.name}: {warning}')
+        logger.info(f'roles: {len(roles)}')
+
+        # tablespaces first: users, quotas and segments need them
+        result = [tablespace.to_statement() for tablespace in tablespaces]
+        # then the roles, before any grant to them: every CREATE ROLE, then what the roles get
+        # (a role can be granted another one created here)
+        for role in roles:
+            result.append(role.create_statement())
+        for role in roles:
+            result += role.role_grant_statements()
+        for role in roles:
+            result += role.system_grant_statements()
+        return result + statements
 
     def log_counts(self, statements: list[DDLStatement]) -> list[str]:
-        """Logs the statements per schema and object type; returns the schemas asked for that have none."""
+        """Logs the statements per schema and object type; returns the schemas asked for that have none.
+
+        A user without objects (a grantee, an application account) is not empty: its own statements
+        (CREATE USER, its grants, default role, quotas) have no schema and go to DATABASE_DIR, but its
+        CREATE USER names it.
+        """
 
         # schema -> object type -> number of statements
         counts: dict[str, Counter] = {schema: Counter() for schema in self.schemas}
+        users = set()
         for stmt in statements:
             counts.setdefault(stmt.schema_dir, Counter())[stmt.object_type] += 1
+            if stmt.object_type == USER:
+                users.add(stmt.name)
 
         for schema, type_counts in counts.items():
             if schema not in self.schemas and schema != DATABASE_DIR:
                 logger.warning(f'{schema}: statements of a schema not asked for')
 
             if not type_counts:
-                logger.warning(f'{schema}: nothing fetched (schema missing, or not visible to this user?)')
+                if schema in users:
+                    logger.info(f'{schema}: user only, no objects')
+                else:
+                    logger.warning(f'{schema}: nothing fetched (schema missing, or not visible to this user?)')
                 continue
 
             summary = ', '.join(f'{object_type} {count}' for object_type, count in sorted(type_counts.items()))
             logger.info(f'{schema}: {type_counts.total()} statements: {summary}')
 
-        return [schema for schema in self.schemas if not counts[schema]]
+        return [schema for schema in self.schemas if not counts[schema] and schema not in users]
 
     def clear(self, schema_dirs: set[str]):
         """Removes what a previous run wrote: install.sql and the phase files, nothing else."""
@@ -178,8 +210,11 @@ class BaselineExporter:
             # views (FORCE) and PL/SQL can be created invalid when what they use comes later
             'whenever sqlerror continue',
         ]
+        # only the schemas with objects: a user without any has nothing to compile
+        schemas_with_phases = {phase.schema for phase in phases}
         for schema in self.schemas:
-            lines.append(f"exec dbms_utility.compile_schema(schema => '{schema}', compile_all => false)")
+            if schema in schemas_with_phases:
+                lines.append(f"exec dbms_utility.compile_schema(schema => '{schema}', compile_all => false)")
         # a log that doesn't end with it: the install stopped early
         lines.append(f'{PROGRESS}done')
 

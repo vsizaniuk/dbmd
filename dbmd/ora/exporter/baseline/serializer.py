@@ -176,3 +176,91 @@ class Tablespace(BaseModel):
 
     def to_statement(self) -> DDLStatement:
         return DDLStatement(object_type='TABLESPACE', name=self.name, ddl=self.render())
+
+
+class Role(BaseModel):
+    """A role the install needs: SCHEMA_EXPORT creates none, but grants objects to them and
+    grants them to users.
+
+    Written from the dictionary: CREATE ROLE, identified as in the source (by a package, externally,
+    globally), then the roles and system privileges it has. A password protected role can't be
+    copied: its password can't be exported (see password_protected).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    authentication_type: str = 'NONE'  # NONE, APPLICATION, EXTERNAL, GLOBAL, PASSWORD
+    # the package that enables an APPLICATION role: (schema, package)
+    package: tuple[str, str] | None = None
+    # grants it has on objects outside the exported schemas: not part of the baseline
+    outside_grants: int = 0
+    # (granted role, with admin option)
+    roles: list[tuple[str, bool]] = []
+    # (system privilege, with admin option)
+    system_privileges: list[tuple[str, bool]] = []
+
+    @classmethod
+    def from_rows(cls, roles: list[tuple], privileges: list[tuple[str, str, str, str]]) -> list['Role']:
+        """roles, privileges: as sql.get_roles / sql.get_role_privileges return them."""
+
+        granted: dict[str, list[tuple[str, bool]]] = {}
+        system: dict[str, list[tuple[str, bool]]] = {}
+        for grantee, kind, privilege, admin_option in privileges:
+            target = granted if kind == 'ROLE' else system
+            target.setdefault(grantee, []).append((privilege, admin_option == 'YES'))
+
+        result = []
+        for name, authentication_type, package_schema, package, outside_grants in roles:
+            result.append(cls(name=name,
+                              authentication_type=authentication_type,
+                              package=(package_schema, package) if package else None,
+                              outside_grants=outside_grants,
+                              roles=granted.get(name, []),
+                              system_privileges=system.get(name, [])))
+        return result
+
+    @property
+    def password_protected(self) -> bool:
+        return self.authentication_type == 'PASSWORD'
+
+    def warnings(self) -> list[str]:
+        if self.outside_grants:
+            return [f'{self.outside_grants} grants on objects outside the exported schemas are not exported']
+        return []
+
+    def identified(self) -> str:
+        """The IDENTIFIED clause of CREATE ROLE, '' for a role with none."""
+
+        if self.authentication_type == 'NONE':
+            return ''
+        if self.authentication_type == 'APPLICATION' and self.package:
+            schema, package = self.package
+            # the package itself is created later, with the schema's code: it's needed only when the role is enabled
+            return f' IDENTIFIED USING "{schema}"."{package}"'
+        if self.authentication_type == 'EXTERNAL':
+            return ' IDENTIFIED EXTERNALLY'
+        if self.authentication_type == 'GLOBAL':
+            return ' IDENTIFIED GLOBALLY'
+        raise ValueError(f'role {self.name}: authentication {self.authentication_type} can\'t be copied')
+
+    @staticmethod
+    def _grant(privilege: str, grantee: str, admin: bool) -> str:
+        return f'GRANT {privilege} TO "{grantee}"{" WITH ADMIN OPTION" if admin else ""};'
+
+    def create_statement(self) -> DDLStatement:
+        return DDLStatement(object_type='ROLE', name=self.name, ddl=f'CREATE ROLE "{self.name}"{self.identified()};')
+
+    def role_grant_statements(self) -> list[DDLStatement]:
+        statements = []
+        for role, admin in self.roles:
+            ddl = self._grant(f'"{role}"', self.name, admin)
+            statements.append(DDLStatement(object_type='ROLE_GRANT', name=self.name, ddl=ddl))
+        return statements
+
+    def system_grant_statements(self) -> list[DDLStatement]:
+        statements = []
+        for privilege, admin in self.system_privileges:
+            ddl = self._grant(privilege, self.name, admin)
+            statements.append(DDLStatement(object_type='SYSTEM_GRANT', name=self.name, ddl=ddl))
+        return statements
