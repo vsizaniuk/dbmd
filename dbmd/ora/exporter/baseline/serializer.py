@@ -193,8 +193,6 @@ class Role(BaseModel):
     authentication_type: str = 'NONE'  # NONE, APPLICATION, EXTERNAL, GLOBAL, PASSWORD
     # the package that enables an APPLICATION role: (schema, package)
     package: tuple[str, str] | None = None
-    # grants it has on objects outside the exported schemas: not part of the baseline
-    outside_grants: int = 0
     # a common role (C##...) of a CDB: defined in the root, can't be created in a PDB
     common: bool = False
     # (granted role, with admin option)
@@ -213,11 +211,10 @@ class Role(BaseModel):
             target.setdefault(grantee, []).append((privilege, admin_option == 'YES'))
 
         result = []
-        for name, authentication_type, package_schema, package, outside_grants, common in roles:
+        for name, authentication_type, package_schema, package, common in roles:
             result.append(cls(name=name,
                               authentication_type=authentication_type,
                               package=(package_schema, package) if package else None,
-                              outside_grants=outside_grants,
                               common=common == 'YES',
                               roles=granted.get(name, []),
                               system_privileges=system.get(name, [])))
@@ -226,11 +223,6 @@ class Role(BaseModel):
     @property
     def password_protected(self) -> bool:
         return self.authentication_type == 'PASSWORD'
-
-    def warnings(self) -> list[str]:
-        if self.outside_grants:
-            return [f'{self.outside_grants} grants on objects outside the exported schemas are not exported']
-        return []
 
     def identified(self) -> str:
         """The IDENTIFIED clause of CREATE ROLE, '' for a role with none."""
@@ -481,3 +473,90 @@ class QueueTable(BaseModel):
 
     def to_statement(self) -> DDLStatement:
         return DDLStatement(object_type='AQ_QUEUE_TABLE', db_schema=self.owner, name=self.name, ddl=self.render())
+
+
+# the buffer view of one queue table on the source instance (SYS.QT<n>_BUFFER): the queue creation
+# on the target makes its own
+QUEUE_BUFFER_VIEW = re.compile(r'^QT\d+_BUFFER$')
+# object types granted as ON "OWNER"."NAME"; others need their own form (ON USER, ON EDITION, ON JAVA SOURCE,
+# DBMS_AQADM.grant_queue_privilege for queues, ...) and are skipped
+PLAIN_GRANT_TYPES = {'TABLE', 'VIEW', 'MATERIALIZED VIEW', 'SEQUENCE', 'SYNONYM', 'PACKAGE', 'PROCEDURE',
+                     'FUNCTION', 'TYPE', 'LIBRARY', 'OPERATOR', 'INDEXTYPE'}
+
+
+class ReceivedGrant(BaseModel):
+    """A grant a schema (or a role created for it) has on an object of another owner, e.g.
+    SELECT ON SYS.V_$SESSION: SCHEMA_EXPORT doesn't write it, the schema's code and views need it.
+
+    Written guarded: an object the target doesn't have (another Oracle version) is skipped with a
+    message (needs serveroutput) rather than stopping the install; what uses it stays invalid.
+    The install runs as SYS, or a user that may grant the owner's objects (GRANT ANY OBJECT PRIVILEGE).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    grantee: str
+    owner: str
+    object_name: str
+    object_type: str | None = None   # TABLE, VIEW, PACKAGE, DIRECTORY, ...; None for a column grant
+    privilege: str
+    column: str | None = None
+    grantable: bool = False
+    hierarchy: bool = False
+    oracle_owner: bool = False       # the owner is Oracle-maintained: it exists on every instance
+
+    @classmethod
+    def from_row(cls, row: tuple) -> 'ReceivedGrant':
+        """row: as sql.get_received_grants returns it."""
+        grantee, owner, object_name, object_type, privilege, column, grantable, hierarchy, oracle_maintained = row
+        return cls(grantee=grantee, owner=owner, object_name=object_name, object_type=object_type,
+                   privilege=privilege, column=column, grantable=grantable == 'YES', hierarchy=hierarchy == 'YES',
+                   oracle_owner=oracle_maintained == 'Y')
+
+    def skip_reason(self) -> str | None:
+        """Why the grant isn't written, None when it is."""
+        if not self.oracle_owner:
+            return f'owner {self.owner} not exported'
+        if self.object_type == 'DIRECTORY':
+            return 'directories are not created'
+        if QUEUE_BUFFER_VIEW.match(self.object_name):
+            return 'buffer view of a queue table of the source instance'
+        # a column grant has no type (dba_col_privs): on a table or view
+        if self.object_type is not None and self.object_type not in PLAIN_GRANT_TYPES:
+            return f'object type {self.object_type} not handled'
+        return None
+
+    def ddl(self) -> str:
+        """The GRANT, without terminator."""
+        privilege = self.privilege
+        if self.column:
+            privilege += f' ("{self.column}")'
+        text = f'GRANT {privilege} ON "{self.owner}"."{self.object_name}" TO "{self.grantee}"'
+        if self.hierarchy:
+            text += ' WITH HIERARCHY OPTION'
+        if self.grantable:
+            text += ' WITH GRANT OPTION'
+        return text
+
+    def render(self) -> str:
+        ddl = self.ddl()
+        # ORA-00942 table or view does not exist, ORA-04042 procedure ... does not exist;
+        # a column grant: ORA-00904 invalid identifier (the column isn't in the target's version of the view)
+        codes = '-942, -4042, -904' if self.column else '-942, -4042'
+        return ("begin\n"
+                f"  execute immediate {sql_literal(ddl)};\n"
+                "exception\n"
+                "  when others then\n"
+                f"    if sqlcode in ({codes}) then\n"
+                f"      dbms_output.put_line({sql_literal('skipped, not on this instance: ' + ddl)});\n"
+                "    else\n"
+                "      raise;\n"
+                "    end if;\n"
+                "end;\n"
+                "/")
+
+    def describe(self) -> str:
+        return f'{self.privilege} on {self.owner}.{self.object_name} to {self.grantee}'
+
+    def to_statement(self) -> DDLStatement:
+        return DDLStatement(object_type='RECEIVED_GRANT', name=self.grantee, ddl=self.render())

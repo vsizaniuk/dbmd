@@ -114,8 +114,8 @@ class BaselineSQL(ExporterSQL):
     # those, all the way down. Oracle-maintained roles exist on every instance and are left out.
     # Only role grantees start the walk: following the users that have grants would bring in their
     # roles too, which the install doesn't need (and their grants are dropped, see postprocess).
-    # With how each is identified (the package of an application role), and the number of grants it
-    # has on objects outside the schemas: SCHEMA_EXPORT writes grants on the schemas' objects only.
+    # With how each is identified (the package of an application role). Their grants on objects
+    # outside the schemas: select_received_grants.
     select_roles = '''
     with schemas as (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$'))),
     direct as (
@@ -130,12 +130,7 @@ class BaselineSQL(ExporterSQL):
       union all
       select p.granted_role from dba_role_privs p join tree t on p.grantee = t.role
     )
-    select r.role, r.authentication_type, a.schema, a.package,
-           (select count(*) from dba_tab_privs p
-             where p.grantee = r.role and p.owner not in (select name from schemas))
-           + (select count(*) from dba_col_privs p
-             where p.grantee = r.role and p.owner not in (select name from schemas)) as outside_grants,
-           r.common
+    select r.role, r.authentication_type, a.schema, a.package, r.common
       from dba_roles r
       left join dba_application_roles a on a.role = r.role
      where r.role in (select role from tree)
@@ -155,6 +150,29 @@ class BaselineSQL(ExporterSQL):
       from dba_sys_privs
      where grantee in (select name from roles)
      order by 1, 2, 3
+    '''
+
+    # Grants the schemas and the roles created for them receive on objects of other owners (SYS, ...):
+    # SCHEMA_EXPORT writes grants with the object's owner only. Code and views of the schemas need them.
+    # Table and column privileges; with the owner's oracle_maintained flag (only those owners exist on
+    # every instance).
+    select_received_grants = '''
+    with grantees as (select name from json_table(:grantees, '$[*]' columns (name varchar2(128) path '$'))),
+    schemas as (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$')))
+    select p.grantee, p.owner, p.table_name, p.type, p.privilege, null as column_name, p.grantable, p.hierarchy,
+           u.oracle_maintained
+      from dba_tab_privs p
+      left join dba_users u on u.username = p.owner
+     where p.grantee in (select name from grantees)
+       and p.owner not in (select name from schemas)
+    union all
+    select p.grantee, p.owner, p.table_name, null, p.privilege, p.column_name, p.grantable, 'NO',
+           u.oracle_maintained
+      from dba_col_privs p
+      left join dba_users u on u.username = p.owner
+     where p.grantee in (select name from grantees)
+       and p.owner not in (select name from schemas)
+     order by 1, 2, 3, 5, 6
     '''
 
     # Users and roles every instance has (SYS, SYSTEM, CONNECT, DBA, ...): a grant to them can stay
@@ -232,9 +250,8 @@ def get_link_dependencies(conn: Connection, schemas: list[str]) -> list[tuple[st
         return cur.fetchall()
 
 
-def get_roles(conn: Connection, schemas: list[str]) -> list[tuple[str, str, str | None, str | None, int, str]]:
-    """[(role, authentication type, package schema, package, grants on objects outside the schemas,
-    common YES / NO)]"""
+def get_roles(conn: Connection, schemas: list[str]) -> list[tuple[str, str, str | None, str | None, str]]:
+    """[(role, authentication type, package schema, package, common YES / NO)]"""
     with conn.cursor() as cur:
         BaselineSQL.select_roles.execute(cur, {'schemas': json.dumps(schemas)})
         return cur.fetchall()
@@ -246,6 +263,13 @@ def get_role_privileges(conn: Connection, roles: list[str]) -> list[tuple[str, s
         return []
     with conn.cursor() as cur:
         BaselineSQL.select_role_privileges.execute(cur, {'roles': json.dumps(roles)})
+        return cur.fetchall()
+
+
+def get_received_grants(conn: Connection, grantees: list[str], schemas: list[str]) -> list[tuple]:
+    """Rows of select_received_grants, column order as there."""
+    with conn.cursor() as cur:
+        BaselineSQL.select_received_grants.execute(cur, {'grantees': json.dumps(grantees), 'schemas': json.dumps(schemas)})
         return cur.fetchall()
 
 

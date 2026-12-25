@@ -9,7 +9,7 @@ import logging
 import re
 from collections import Counter
 
-from .serializer import DATABASE_DIR, DDLStatement, QueueTable
+from .serializer import DATABASE_DIR, DDLStatement, QueueTable, sql_literal
 
 logger = logging.getLogger(__name__)
 
@@ -493,6 +493,92 @@ def queue_tables_created(statements: list[DDLStatement], queue_tables: list[Queu
     return result
 
 
+# A GRANT on a view compiles it, and a view (created FORCE) can't compile yet when its owner still
+# lacks a grant on another schema's view that comes later in the stream (ORA-04063). Such a grant is
+# deferred: it doesn't stop the install, and VIEW_GRANT_RETRY, after the recompile, grants every view
+# grant again until nothing changes; it fails the install with what's left.
+VIEW_GRANT_RETRY = 'VIEW_GRANT_RETRY'
+
+
+def deferred_grant(grant: str) -> str:
+    """A grant on a view: skipped on ORA-04063 (view has errors) with a message, anything else stops the install."""
+    return ("begin\n"
+            f"  execute immediate {sql_literal(grant)};\n"
+            "exception\n"
+            "  when others then\n"
+            "    if sqlcode = -4063 then\n"
+            f"      dbms_output.put_line({sql_literal('deferred: ' + grant)});\n"
+            "    else\n"
+            "      raise;\n"
+            "    end if;\n"
+            "end;\n"
+            "/")
+
+
+def view_grant_retry(grants: list[str]) -> str:
+    """Grants every view grant in passes until a pass grants nothing new (GRANT is idempotent);
+    raises with what's left and why."""
+
+    items = ',\n    '.join(sql_literal(grant) for grant in grants)
+    return ("declare\n"
+            "  type t_grants is table of varchar2(4000);\n"
+            f"  l_grants  t_grants := t_grants(\n    {items});\n"
+            "  l_granted pls_integer;\n"
+            "  l_left    pls_integer;\n"
+            "  l_errors  varchar2(32767);\n"
+            "begin\n"
+            "  loop\n"
+            "    l_granted := 0;\n"
+            "    l_left := 0;\n"
+            "    l_errors := null;\n"
+            "    for i in 1 .. l_grants.count loop\n"
+            "      if l_grants(i) is not null then\n"
+            "        begin\n"
+            "          execute immediate l_grants(i);\n"
+            "          l_grants(i) := null;\n"
+            "          l_granted := l_granted + 1;\n"
+            "        exception\n"
+            "          when others then\n"
+            "            l_left := l_left + 1;\n"
+            "            l_errors := substr(l_errors || chr(10) || l_grants(i) || ': ' || sqlerrm, 1, 32000);\n"
+            "        end;\n"
+            "      end if;\n"
+            "    end loop;\n"
+            "    dbms_output.put_line('view grants: ' || l_granted || ' granted, ' || l_left || ' left');\n"
+            "    exit when l_left = 0 or l_granted = 0;\n"
+            "  end loop;\n"
+            "  if l_left > 0 then\n"
+            "    dbms_output.put_line('view grants failed:' || l_errors);\n"
+            "    raise_application_error(-20001, l_left || ' view grants failed:' || substr(l_errors, 1, 1900));\n"
+            "  end if;\n"
+            "end;\n"
+            "/")
+
+
+def view_grants_deferred(statements: list[DDLStatement]) -> list[DDLStatement]:
+    """Grants on the stream's views deferred, and the retry of all of them as the last statement.
+    Views are known from the stream's own CREATE VIEW statements."""
+
+    views = set()
+    for stmt in statements:
+        if stmt.object_type == 'VIEW':
+            views.add((stmt.schema_dir, stmt.name))
+
+    result = []
+    grants = []
+    for stmt in statements:
+        if stmt.object_type == 'OBJECT_GRANT' and (stmt.base_object_schema, stmt.base_object_name) in views:
+            grant = stmt.ddl.strip().rstrip(';').rstrip()
+            grants.append(grant)
+            stmt = stmt.model_copy(update={'ddl': deferred_grant(grant)})
+        result.append(stmt)
+
+    if grants:
+        result.append(DDLStatement(object_type=VIEW_GRANT_RETRY, name='VIEWS', ddl=view_grant_retry(grants)))
+        logger.info(f'grants on views: {len(grants)}, retried after the recompile')
+    return result
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -523,5 +609,7 @@ def postprocess(statements: list[DDLStatement], schemas: list[str], oracle_maint
     statements = queue_tables_created(statements, queue_tables or [])
     statements = sqlplus_terminators(statements)
     statements = grants_to_known_grantees(statements, known_grantees(statements, oracle_maintained))
+    # last: the grants it wraps must be plain GRANTs for the rules above
+    statements = view_grants_deferred(statements)
     check_no_password_hashes(statements)
     return statements

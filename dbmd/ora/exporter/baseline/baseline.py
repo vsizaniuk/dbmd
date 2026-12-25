@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from dbmd.ora.exporter.sql import connect
 
 from . import sql
-from .postprocess import USER, postprocess
-from .serializer import DDLStatement, DATABASE_DIR, QueueTable, Role, Tablespace
+from .postprocess import USER, VIEW_GRANT_RETRY, postprocess
+from .serializer import DDLStatement, DATABASE_DIR, QueueTable, ReceivedGrant, Role, Tablespace
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,7 @@ class BaselineExporter:
             tablespaces = [Tablespace.from_row(row) for row in sql.get_tablespaces(conn, self.schemas)]
             role_rows = sql.get_roles(conn, self.schemas)
             role_privileges = sql.get_role_privileges(conn, [row[0] for row in role_rows])
+            received_rows = sql.get_received_grants(conn, self.schemas + [row[0] for row in role_rows], self.schemas)
             link_dependencies = sql.get_link_dependencies(conn, self.schemas)
             self.oracle_maintained = sql.get_oracle_maintained(conn)
             self.queue_tables = QueueTable.from_rows(*sql.get_queue_tables(conn, self.schemas))
@@ -132,10 +133,8 @@ class BaselineExporter:
         if common:
             # CREATE ROLE C##... fails in a PDB (ORA-65096): they're created in the CDB root, by its DBA
             raise ValueError(f'common roles, not created by a PDB install: {", ".join(common)}')
-        for role in roles:
-            for warning in role.warnings():
-                logger.warning(f'role {role.name}: {warning}')
         logger.info(f'roles: {len(roles)}')
+        received = self.received_grants(received_rows)
 
         # tablespaces first: users, quotas and segments need them
         result = [tablespace.to_statement() for tablespace in tablespaces]
@@ -147,7 +146,48 @@ class BaselineExporter:
             result += role.role_grant_statements()
         for role in roles:
             result += role.system_grant_statements()
-        return result + statements
+
+        at = self.after_users(statements)
+        return result + statements[:at] + received + statements[at:]
+
+    @staticmethod
+    def after_users(statements: list[DDLStatement]) -> int:
+        """Where the grants on other owners' objects go: after the stream's last CREATE USER (their
+        grantees exist), before any schema object (which may need them). Fails the export when a schema
+        object comes before a CREATE USER: there's no such place then."""
+
+        last_user = -1
+        first_schema = len(statements)
+        for i, stmt in enumerate(statements):
+            if stmt.object_type == 'USER':
+                last_user = i
+            elif stmt.schema_dir != DATABASE_DIR and first_schema == len(statements):
+                first_schema = i
+        if last_user > first_schema:
+            raise ValueError(f'{statements[first_schema].describe()} comes before {statements[last_user].describe()}: '
+                             f'no place for the grants on other owners\' objects')
+        # the users' own DATABASE_DIR statements (grants, default roles, quotas) stay right after them
+        return first_schema
+
+    @staticmethod
+    def received_grants(rows: list[tuple]) -> list[DDLStatement]:
+        """The grants on other owners' objects to write; the ones skipped are logged per grantee and reason."""
+
+        written = []
+        skipped: Counter = Counter()
+        for row in rows:
+            grant = ReceivedGrant.from_row(row)
+            reason = grant.skip_reason()
+            if reason:
+                skipped[(grant.grantee, reason)] += 1
+                logger.debug(f'received grant {grant.describe()}: skipped, {reason}')
+                continue
+            written.append(grant.to_statement())
+
+        for (grantee, reason), count in sorted(skipped.items()):
+            logger.warning(f'{grantee}: {count} grants on objects of other owners skipped: {reason}')
+        logger.info(f'grants on objects of other owners: {len(written)}')
+        return written
 
     def log_counts(self, statements: list[DDLStatement]) -> list[str]:
         """Logs the statements per schema and object type; returns the schemas asked for that have none.
@@ -212,6 +252,8 @@ class BaselineExporter:
             f'-- Schemas: {", ".join(self.schemas)}',
             '',
             'set define off',
+            # messages of the guarded statements (grants on objects the target may not have)
+            'set serveroutput on',
             # a blank line inside a statement (view text, comments) must not end it
             'set sqlblanklines on',
             # a line holding only '.' inside a statement (PL/SQL, view text) must not end it
@@ -219,7 +261,11 @@ class BaselineExporter:
             'whenever sqlerror exit failure rollback',
             '',
         ]
+        # the view grant retry runs after the recompile (see postprocess.view_grants_deferred)
+        retries = [phase for phase in phases if phase.object_type == VIEW_GRANT_RETRY]
         for phase in phases:
+            if phase.object_type == VIEW_GRANT_RETRY:
+                continue
             lines.append(f'{PROGRESS}{phase.path()}')
             lines.append(f'@@{phase.path()}')
         lines += [
@@ -233,6 +279,11 @@ class BaselineExporter:
         for schema in self.schemas:
             if schema in schemas_with_phases:
                 lines.append(f"exec dbms_utility.compile_schema(schema => '{schema}', compile_all => false)")
+        if retries:
+            lines += ['', 'whenever sqlerror exit failure rollback']
+            for phase in retries:
+                lines.append(f'{PROGRESS}{phase.path()}')
+                lines.append(f'@@{phase.path()}')
         # a log that doesn't end with it: the install stopped early
         lines.append(f'{PROGRESS}done')
 
