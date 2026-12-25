@@ -593,6 +593,105 @@ def view_grants_deferred(statements: list[DDLStatement]) -> list[DDLStatement]:
     return result
 
 
+MATERIALIZED_VIEW = 'MATERIALIZED_VIEW'
+MATERIALIZED_VIEW_LOG = 'MATERIALIZED_VIEW_LOG'
+PREBUILT = re.compile(r'\bON\s+PREBUILT\s+TABLE\b', re.IGNORECASE)
+BUILD = re.compile(r'(?<!")\bBUILD\s+(?:IMMEDIATE|DEFERRED)\b', re.IGNORECASE)
+REFRESH_CLAUSE = re.compile(r'(?<!")\b(?:NEVER\s+REFRESH|REFRESH)\b', re.IGNORECASE)
+OBJECT_MVIEW = re.compile(r'\s*OF\b', re.IGNORECASE)
+DEFAULT_COLLATION = re.compile(r'(?<!")\bDEFAULT\s+COLLATION\s+(?:"[^"]+"|\w+)', re.IGNORECASE)
+# the query starts at the first AS after the refresh clause
+QUERY_START = re.compile(r'(?<!")\bAS\b', re.IGNORECASE)
+WITH_ROWID = re.compile(r'\bWITH\s+ROWID\b', re.IGNORECASE)
+LOG_ON = re.compile(r'^\s*CREATE\s+MATERIALIZED\s+VIEW\s+LOG\s+ON\s+"([^"]+)"\."([^"]+)"', re.IGNORECASE)
+
+
+def on_prebuilt_table(stmt: DDLStatement) -> str:
+    """The mview attached to its container table instead of creating it: the physical attributes,
+    BUILD and USING INDEX (between the column list and the refresh clause) become ON PREBUILT TABLE.
+    The refresh, query rewrite clauses and the query stay."""
+
+    header = re.compile(rf'^\s*CREATE\s+MATERIALIZED\s+VIEW\s+"{re.escape(stmt.schema_dir)}"\."{re.escape(stmt.name)}"',
+                        re.IGNORECASE)
+    match = header.match(stmt.ddl)
+    if not match:
+        raise ValueError(f'{stmt.describe()}: unexpected start of the statement')
+    end = match.end()
+    if OBJECT_MVIEW.match(stmt.ddl, end):
+        raise ValueError(f'{stmt.describe()}: object materialized views (OF <type>) are not handled')
+    gap = len(stmt.ddl[end:]) - len(stmt.ddl[end:].lstrip())
+    if stmt.ddl[end + gap:end + gap + 1] == '(':
+        end = closing_paren(stmt.ddl, end + gap) + 1
+
+    build = BUILD.search(stmt.ddl, end)
+    if not build:
+        raise ValueError(f'{stmt.describe()}: no BUILD clause')
+    refresh = REFRESH_CLAUSE.search(stmt.ddl, build.end())
+    if not refresh:
+        raise ValueError(f'{stmt.describe()}: no refresh clause after BUILD')
+    query = QUERY_START.search(stmt.ddl, refresh.start())
+    refresh_clause = stmt.ddl[refresh.start():query.start() if query else len(stmt.ddl)]
+    # its container has the hidden M_ROW$$ column, which the query doesn't produce: not checked yet
+    # whether ON PREBUILT TABLE takes it
+    if WITH_ROWID.search(refresh_clause):
+        raise ValueError(f'{stmt.describe()}: ROWID materialized views are not handled')
+
+    # the collation goes before ON PREBUILT TABLE, like on the source; the rest of the cut text is physical
+    collation = DEFAULT_COLLATION.search(stmt.ddl[end:refresh.start()])
+    kept = f'\n  {collation.group(0)}' if collation else ''
+    return stmt.ddl[:end] + kept + '\n  ON PREBUILT TABLE WITHOUT REDUCED PRECISION\n  ' + stmt.ddl[refresh.start():]
+
+
+def mviews_prebuilt(statements: list[DDLStatement]) -> list[DDLStatement]:
+    """SCHEMA_EXPORT writes an mview's container as a TABLE (with its indexes, grants and comments)
+    and the mview as BUILD IMMEDIATE, which would create the container again (ORA-00955): the mview
+    is written ON PREBUILT TABLE instead. Its logs go right before the first mview: a fast refresh
+    needs them when the mview is created (ORA-23413), and they only need their base tables."""
+
+    first_mview = None
+    for i, stmt in enumerate(statements):
+        if stmt.object_type == MATERIALIZED_VIEW:
+            first_mview = i
+            break
+    if first_mview is None:
+        return statements
+
+    # the logs from the first mview on move before it; the ones before it stay
+    before = statements[:first_mview]
+    logs = []
+    rest = []
+    for stmt in statements[first_mview:]:
+        if stmt.object_type == MATERIALIZED_VIEW_LOG:
+            logs.append(stmt)
+        else:
+            rest.append(stmt)
+
+    tables = set()
+    for stmt in before:
+        if stmt.object_type == TABLE:
+            tables.add((stmt.schema_dir, stmt.name))
+    for log in logs:
+        match = LOG_ON.match(log.ddl)
+        if not match:
+            raise ValueError(f'{log.describe()}: unexpected start of the statement')
+        if (match.group(1), match.group(2)) not in tables:
+            raise ValueError(f'{log.describe()}: its table {match.group(1)}.{match.group(2)} comes after the first '
+                             f'materialized view, the log can\'t move before it')
+
+    result = before + logs
+    for stmt in rest:
+        if stmt.object_type == TABLE:
+            tables.add((stmt.schema_dir, stmt.name))
+        elif stmt.object_type == MATERIALIZED_VIEW:
+            if (stmt.schema_dir, stmt.name) not in tables:
+                raise ValueError(f'{stmt.describe()}: no container table before it')
+            if not PREBUILT.search(stmt.ddl):
+                stmt = stmt.model_copy(update={'ddl': on_prebuilt_table(stmt)})
+                logger.info(f'{stmt.describe()}: on prebuilt table')
+        result.append(stmt)
+    return result
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -621,6 +720,7 @@ def postprocess(statements: list[DDLStatement], schemas: list[str], oracle_maint
     statements = default_roles_all(statements)
     statements = interval_partitions_dropped(statements)
     statements = queue_tables_created(statements, queue_tables or [])
+    statements = mviews_prebuilt(statements)
     statements = sqlplus_terminators(statements)
     statements = grants_to_known_grantees(statements, known_grantees(statements, oracle_maintained))
     # last: the grants it wraps must be plain GRANTs for the rules above
