@@ -267,3 +267,217 @@ class Role(BaseModel):
             ddl = self._grant(privilege, self.name, admin)
             statements.append(DDLStatement(object_type='SYSTEM_GRANT', name=self.name, ddl=ddl))
         return statements
+
+
+def sql_literal(value: str | None) -> str:
+    """A PL/SQL string literal, null for None."""
+    if value is None:
+        return 'null'
+    return "'" + value.replace("'", "''") + "'"
+
+
+# a name DBMS_AQADM takes as it is (unquoted): anything else isn't handled
+PLAIN_NAME = re.compile(r'^[A-Z][A-Z0-9_$#]*$')
+RETENTION = re.compile(r'^\d+(\.\d+)?$')
+
+
+class Queue(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    queue_type: str                   # NORMAL_QUEUE, EXCEPTION_QUEUE
+    # unscaled NUMBERs: a fraction is possible
+    max_retries: int | float | None = None
+    retry_delay: int | float | None = None
+    retention: str | None = None      # seconds, or FOREVER
+    comment: str | None = None
+    enqueue: bool = False
+    dequeue: bool = False
+    sharded: bool = False
+
+
+class Subscriber(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    queue_name: str
+    name: str | None
+    address: str | None = None
+    protocol: int | None = None
+    transformation: str | None = None
+    rule: str | None = None
+    delivery_mode: str = 'PERSISTENT'  # PERSISTENT, BUFFERED, PERSISTENT_OR_BUFFERED
+    queue_to_queue: bool = False
+
+
+class QueueTable(BaseModel):
+    """A queue table (AQ) with its queues and subscribers, created with DBMS_AQADM.
+
+    SCHEMA_EXPORT writes a queue table the way Data Pump imports it (plain DDL on its AQ$ objects,
+    then DBMS_AQ_IMP_INTERNAL calls), which only an import may run (ORA-24005). DBMS_AQADM creates
+    the queue table with all its AQ$ objects, the default exception queue included.
+
+    Not handled (see problems): sharded queues / transactional event queues, payloads other than an
+    object type or RAW, subscriber transformations, names that need quoting.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    owner: str
+    name: str
+    payload_kind: str                  # OBJECT, RAW, ...
+    payload_type: str | None = None    # OWNER.TYPE for OBJECT
+    sort_order: str | None = None      # e.g. COMMIT_TIME, PRIORITY, ENQUEUE_TIME
+    multiple_consumers: bool = False
+    transactional: bool = False        # message grouping
+    compatible: str | None = None
+    comment: str | None = None
+    secure: bool = False
+    tablespace: str | None = None
+    queues: list[Queue] = []
+    subscribers: list[Subscriber] = []
+
+    DELIVERY_MODES: ClassVar[dict[str, str]] = {'PERSISTENT': 'dbms_aqadm.persistent',
+                                                'BUFFERED': 'dbms_aqadm.buffered',
+                                                'PERSISTENT_OR_BUFFERED': 'dbms_aqadm.persistent_or_buffered'}
+    QUEUE_TYPES: ClassVar[dict[str, str]] = {'NORMAL_QUEUE': 'dbms_aqadm.normal_queue',
+                                             'EXCEPTION_QUEUE': 'dbms_aqadm.exception_queue'}
+    # dba_queue_tables.sort_order -> create_queue_table(sort_list => ...)
+    SORT_KEYS: ClassVar[dict[str, str]] = {'ENQUEUE_TIME': 'ENQ_TIME', 'ENQ_TIME': 'ENQ_TIME',
+                                           'PRIORITY': 'PRIORITY', 'COMMIT_TIME': 'COMMIT_TIME'}
+
+    @classmethod
+    def from_rows(cls, queue_tables: list[tuple], queues: list[tuple], subscribers: list[tuple]) -> list['QueueTable']:
+        """Rows as sql.get_queue_tables returns them."""
+
+        queues_of: dict[tuple[str, str], list[Queue]] = {}
+        for (owner, queue_table, name, queue_type, max_retries, retry_delay, retention, comment,
+             enqueue, dequeue, sharded) in queues:
+            queue = Queue(name=name, queue_type=queue_type, max_retries=max_retries, retry_delay=retry_delay,
+                          retention=retention, comment=comment, enqueue=enqueue == 'YES', dequeue=dequeue == 'YES',
+                          sharded=sharded == 'TRUE')
+            queues_of.setdefault((owner, queue_table), []).append(queue)
+
+        subscribers_of: dict[tuple[str, str], list[Subscriber]] = {}
+        for (owner, queue_table, queue_name, name, address, protocol, transformation, rule,
+             delivery_mode, queue_to_queue) in subscribers:
+            subscriber = Subscriber(queue_name=queue_name, name=name, address=address, protocol=protocol,
+                                    transformation=transformation, rule=rule,
+                                    delivery_mode=delivery_mode or 'PERSISTENT', queue_to_queue=queue_to_queue == 'TRUE')
+            subscribers_of.setdefault((owner, queue_table), []).append(subscriber)
+
+        result = []
+        for (owner, name, payload_kind, payload_type, sort_order, recipients, message_grouping,
+             compatible, comment, secure, tablespace) in queue_tables:
+            result.append(cls(owner=owner, name=name, payload_kind=payload_kind, payload_type=payload_type,
+                              sort_order=sort_order, multiple_consumers=recipients == 'MULTIPLE',
+                              transactional=message_grouping == 'TRANSACTIONAL', compatible=compatible,
+                              comment=comment, secure=secure == 'YES', tablespace=tablespace,
+                              queues=queues_of.get((owner, name), []),
+                              subscribers=subscribers_of.get((owner, name), [])))
+        return result
+
+    @property
+    def default_exception_queue(self) -> str:
+        """Created by create_queue_table itself."""
+        return f'AQ$_{self.name}_E'
+
+    def qualified(self, name: str) -> str:
+        return f'{self.owner}.{name}'
+
+    def sort_list(self) -> str | None:
+        if not self.sort_order:
+            return None
+        keys = []
+        for key in self.sort_order.split(','):
+            keys.append(self.SORT_KEYS[key.strip().upper()])
+        return ','.join(keys)
+
+    def problems(self) -> list[str]:
+        """What render can't create as in the source: the export fails on any."""
+
+        found = []
+        for name in [self.owner, self.name] + [queue.name for queue in self.queues]:
+            if not PLAIN_NAME.match(name):
+                found.append(f'name {name} needs quoting')
+        if self.payload_kind == 'OBJECT' and not self.payload_type:
+            found.append('object payload without its type')
+        elif self.payload_kind not in ('OBJECT', 'RAW'):
+            found.append(f'payload {self.payload_kind}')
+        if self.sort_order:
+            for key in self.sort_order.split(','):
+                if key.strip().upper() not in self.SORT_KEYS:
+                    found.append(f'sort order {self.sort_order}')
+                    break
+        for queue in self.queues:
+            if queue.sharded:
+                found.append(f'queue {queue.name}: sharded / transactional event queue')
+            if queue.queue_type not in self.QUEUE_TYPES:
+                found.append(f'queue {queue.name}: type {queue.queue_type}')
+            # written into the block as it is
+            if queue.retention and queue.retention != 'FOREVER' and not RETENTION.match(queue.retention):
+                found.append(f'queue {queue.name}: retention {queue.retention}')
+        for subscriber in self.subscribers:
+            if subscriber.transformation:
+                found.append(f'subscriber {subscriber.name}: transformation {subscriber.transformation}')
+            if subscriber.delivery_mode not in self.DELIVERY_MODES:
+                found.append(f'subscriber {subscriber.name}: delivery mode {subscriber.delivery_mode}')
+        return found
+
+    def render(self) -> str:
+        """One PL/SQL block: the queue table, its queues (started as in the source), its subscribers."""
+
+        payload = self.payload_type if self.payload_kind == 'OBJECT' else self.payload_kind
+        args = [f'queue_table        => {sql_literal(self.qualified(self.name))}',
+                f'queue_payload_type => {sql_literal(payload)}']
+        if self.tablespace:
+            storage = 'TABLESPACE "' + self.tablespace + '"'
+            args.append(f'storage_clause     => {sql_literal(storage)}')
+        if self.sort_list():
+            args.append(f'sort_list          => {sql_literal(self.sort_list())}')
+        if self.multiple_consumers:
+            args.append('multiple_consumers => true')
+        if self.transactional:
+            args.append('message_grouping   => dbms_aqadm.transactional')
+        if self.comment:
+            args.append(f'comment            => {sql_literal(self.comment)}')
+        if self.compatible:
+            args.append(f'compatible         => {sql_literal(self.compatible)}')
+        if self.secure:
+            args.append('secure             => true')
+        lines = ['begin', '  dbms_aqadm.create_queue_table(', '    ' + ',\n    '.join(args) + ');']
+
+        for queue in self.queues:
+            if queue.name == self.default_exception_queue:
+                continue
+            args = [f'queue_name     => {sql_literal(self.qualified(queue.name))}',
+                    f'queue_table    => {sql_literal(self.qualified(self.name))}',
+                    f'queue_type     => {self.QUEUE_TYPES[queue.queue_type]}']
+            if queue.max_retries is not None:
+                args.append(f'max_retries    => {queue.max_retries}')
+            if queue.retry_delay is not None:
+                args.append(f'retry_delay    => {queue.retry_delay}')
+            if queue.retention:
+                retention = 'dbms_aqadm.infinite' if queue.retention == 'FOREVER' else queue.retention
+                args.append(f'retention_time => {retention}')
+            if queue.comment:
+                args.append(f'comment        => {sql_literal(queue.comment)}')
+            lines += ['  dbms_aqadm.create_queue(', '    ' + ',\n    '.join(args) + ');']
+
+        for queue in self.queues:
+            if queue.enqueue or queue.dequeue:
+                lines.append(f'  dbms_aqadm.start_queue(queue_name => {sql_literal(self.qualified(queue.name))}, '
+                             f'enqueue => {str(queue.enqueue).lower()}, dequeue => {str(queue.dequeue).lower()});')
+
+        for subscriber in self.subscribers:
+            protocol = 'null' if subscriber.protocol is None else str(subscriber.protocol)
+            agent = f'sys.aq$_agent({sql_literal(subscriber.name)}, {sql_literal(subscriber.address)}, {protocol})'
+            lines.append(f'  dbms_aqadm.add_subscriber(queue_name => {sql_literal(self.qualified(subscriber.queue_name))}, '
+                         f'subscriber => {agent}, rule => {sql_literal(subscriber.rule)}, '
+                         f'queue_to_queue => {str(subscriber.queue_to_queue).lower()}, '
+                         f'delivery_mode => {self.DELIVERY_MODES[subscriber.delivery_mode]});')
+
+        lines += ['end;', '/']
+        return '\n'.join(lines)
+
+    def to_statement(self) -> DDLStatement:
+        return DDLStatement(object_type='AQ_QUEUE_TABLE', db_schema=self.owner, name=self.name, ddl=self.render())

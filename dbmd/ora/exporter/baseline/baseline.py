@@ -9,7 +9,7 @@ from dbmd.ora.exporter.sql import connect
 
 from . import sql
 from .postprocess import USER, postprocess
-from .serializer import DDLStatement, DATABASE_DIR, Role, Tablespace
+from .serializer import DDLStatement, DATABASE_DIR, QueueTable, Role, Tablespace
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,8 @@ class BaselineExporter:
         self.failed: list[str] = []
         # Oracle's own users and roles on the source, read by fetch: grants to them are kept
         self.oracle_maintained: set[str] = set()
+        # the schemas' queue tables, read by fetch: created with DBMS_AQADM (see postprocess)
+        self.queue_tables: list[QueueTable] = []
 
     def fetch(self) -> list[DDLStatement]:
         """The tablespaces the schemas use, the roles they need, then the SCHEMA_EXPORT stream.
@@ -105,6 +107,7 @@ class BaselineExporter:
             role_privileges = sql.get_role_privileges(conn, [row[0] for row in role_rows])
             link_dependencies = sql.get_link_dependencies(conn, self.schemas)
             self.oracle_maintained = sql.get_oracle_maintained(conn)
+            self.queue_tables = QueueTable.from_rows(*sql.get_queue_tables(conn, self.schemas))
             statements = [DDLStatement.from_row(row) for row in sql.fetch_schemas(conn, self.schemas)]
         except Exception:
             self.pool.drop(conn)
@@ -250,7 +253,7 @@ class BaselineExporter:
             if empty:
                 # a typo, a lowercase name, or no privileges: not a baseline to write
                 raise ValueError(f'nothing fetched for: {", ".join(empty)}')
-            statements = postprocess(statements, self.oracle_maintained)
+            statements = postprocess(statements, self.oracle_maintained, self.queue_tables)
             phases = Phase.split(statements)
             await asyncio.to_thread(self.write, phases)
         except Exception as e:

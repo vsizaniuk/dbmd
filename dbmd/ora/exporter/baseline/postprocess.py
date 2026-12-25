@@ -9,7 +9,7 @@ import logging
 import re
 from collections import Counter
 
-from .serializer import DDLStatement
+from .serializer import DDLStatement, QueueTable
 
 logger = logging.getLogger(__name__)
 
@@ -273,8 +273,8 @@ def interval_partitions_dropped(statements: list[DDLStatement]) -> list[DDLState
     """
 
     result = []
-    # dropped partition -> its table, for the check below
-    dropped: dict[str, str] = {}
+    # (schema, table) -> its dropped partitions, for the check below
+    dropped: dict[tuple[str, str], set[str]] = {}
     fixed_tables = set()
     for stmt in statements:
         if stmt.object_type == TABLE:
@@ -292,18 +292,41 @@ def interval_partitions_dropped(statements: list[DDLStatement]) -> list[DDLState
                 if named:
                     logger.warning(f'{stmt.describe()}: interval partitions with their own names dropped: '
                                    f'{", ".join(named)}')
-                for name in removed:
-                    dropped[name] = stmt.describe()
+                if removed:
+                    dropped[(stmt.schema_dir, stmt.name)] = set(removed)
         result.append(stmt)
 
     if dropped:
+        # (schema, table) -> its indexes: an ALTER INDEX names the index, not the table
+        indexes: dict[tuple[str, str], set[str]] = {}
+        for stmt in result:
+            if stmt.object_type == 'INDEX' and stmt.base_object_name and stmt.name:
+                indexes.setdefault((stmt.schema_dir, stmt.base_object_name), set()).add(stmt.name)
         for stmt in result:
             if id(stmt) in fixed_tables:
                 continue
-            for name in PARTITION_REFERENCE.findall(stmt.ddl):
-                if name in dropped:
-                    raise ValueError(f'{stmt.describe()}: names partition {name}, dropped from {dropped[name]}')
+            for (schema, table), names in dropped.items():
+                if not about_table(stmt, schema, table, indexes.get((schema, table), set())):
+                    continue
+                for name in PARTITION_REFERENCE.findall(stmt.ddl):
+                    if name in names:
+                        raise ValueError(f'{stmt.describe()}: names partition {name}, dropped from {schema}.{table}')
     return result
+
+
+REFERENCE_PARTITIONED = re.compile(r'\bPARTITION\s+BY\s+REFERENCE\b', re.IGNORECASE)
+
+
+def about_table(stmt: DDLStatement, schema: str, table: str, indexes: set[str]) -> bool:
+    """Whether a statement can name the table's partitions: it's on the table or one of its indexes
+    (base object or name, or the object named in its text), or it's a reference partitioned table."""
+
+    for name in [table] + sorted(indexes):
+        if stmt.schema_dir == schema and name in (stmt.base_object_name, stmt.name):
+            return True
+        if f'"{schema}"."{name}"' in stmt.ddl:
+            return True
+    return stmt.object_type == TABLE and bool(REFERENCE_PARTITIONED.search(stmt.ddl))
 
 
 # A query with PL/SQL declarations (CREATE VIEW ... AS WITH FUNCTION f ...): SQL*Plus reads it as a
@@ -342,6 +365,116 @@ def sqlplus_terminators(statements: list[DDLStatement]) -> list[DDLStatement]:
     return result
 
 
+# Queue tables: Data Pump's way (DDL on the AQ$ objects, then DBMS_AQ_IMP_INTERNAL / dbms_rule_imp_obj
+# calls) works only inside an import (ORA-24005). Dropped, and the queue table is created with DBMS_AQADM
+# (serializer.QueueTable) where its CREATE TABLE was: after its payload type, before code and grants.
+AQ_IMPORT = re.compile(r'\bDBMS_AQ_IMP_INTERNAL\b', re.IGNORECASE)
+RULE_IMPORT = re.compile(r'\bDBMS_RULE_IMP_OBJ\b', re.IGNORECASE)
+PROCEDURAL_TYPES = {'PROCACT_INSTANCE', 'PROCDEPOBJ', 'PROCOBJ', 'PROCACT_SCHEMA'}
+# grants on the queue table's objects are kept: create_queue_table creates the objects they name
+KEPT_ON_AQ_OBJECTS = {'OBJECT_GRANT'}
+# what create_queue_table makes on its objects besides the named ones: system named constraints, comments
+SYSTEM_CONSTRAINT = re.compile(r'^SYS_C\d+$')
+IDENTIFIER = re.compile(r'[A-Z0-9_$#]+', re.IGNORECASE)
+
+
+def aq_names(queue_table: QueueTable) -> re.Pattern:
+    """The names of the objects a queue table brings: QT, AQ$QT, AQ$QT_S, AQ$_QT_E, ... Exact, so a
+    queue table named QT2 isn't taken for QT."""
+    name = re.escape(queue_table.name)
+    return re.compile(rf'^(?:{name}|AQ\$_?{name}(?:_[A-Z0-9]+)?)$')
+
+
+def queue_names(queue_table: QueueTable) -> re.Pattern:
+    """Its queues and their rule sets (<queue>_N, <queue>_R): named in import calls only."""
+    names = [rf'{re.escape(queue.name)}(?:_[NR])?' for queue in queue_table.queues] or ['(?!)']
+    return re.compile(rf'^(?:{"|".join(names)})$')
+
+
+def made_by_aq(stmt: DDLStatement, objects: re.Pattern) -> bool:
+    """Whether DBMS_AQADM creates it with the queue table: its AQ$ objects (by name), their system named
+    constraints, comments, the import calls."""
+
+    if stmt.object_type in PROCEDURAL_TYPES or stmt.object_type == 'COMMENT':
+        return True
+    if stmt.name and objects.match(stmt.name):
+        return True
+    return stmt.object_type == 'CONSTRAINT' and bool(stmt.name and SYSTEM_CONSTRAINT.match(stmt.name))
+
+
+def queue_tables_created(statements: list[DDLStatement], queue_tables: list[QueueTable]) -> list[DDLStatement]:
+    """Statements of the queue tables' import dropped, each queue table created by its DBMS_AQADM block.
+
+    Fails the export when a queue table can't be created as in the source (QueueTable.problems), when
+    its CREATE TABLE isn't in the stream, or when a queue / rule import call names no known queue table.
+    What else is on the queue table's objects (a trigger, an index of the user's own) is dropped with a warning.
+    """
+
+    problems = []
+    for queue_table in queue_tables:
+        for problem in queue_table.problems():
+            problems.append(f'{queue_table.owner}.{queue_table.name}: {problem}')
+    if problems:
+        raise ValueError(f'queue tables not handled: {"; ".join(problems)}')
+
+    patterns = [(queue_table, aq_names(queue_table), queue_names(queue_table)) for queue_table in queue_tables]
+
+    def owner_of(stmt: DDLStatement) -> QueueTable | None:
+        """The queue table a statement is about: by its name or base object (parse items), and for an
+        import call also by the names in its text."""
+        procedural = stmt.object_type in PROCEDURAL_TYPES
+        for queue_table, objects, queues in patterns:
+            if stmt.schema_dir != queue_table.owner:
+                continue
+            for name in (stmt.name, stmt.base_object_name):
+                if name and (objects.match(name) or (procedural and queues.match(name))):
+                    return queue_table
+        if procedural:
+            words = {word.upper() for word in IDENTIFIER.findall(stmt.ddl)}
+            for queue_table, objects, queues in patterns:
+                if any(objects.match(word) or queues.match(word) for word in words):
+                    return queue_table
+        return None
+
+    result = []
+    dropped: Counter = Counter()
+    created = set()
+    for stmt in statements:
+        procedural = stmt.object_type in PROCEDURAL_TYPES
+        if procedural and not (AQ_IMPORT.search(stmt.ddl) or RULE_IMPORT.search(stmt.ddl)):
+            result.append(stmt)
+            continue
+        queue_table = owner_of(stmt)
+        if queue_table is None:
+            if procedural:
+                # both run only inside an import: kept, it would stop the install
+                raise ValueError(f'{stmt.describe()}: queue / rule import call for no known queue table')
+            result.append(stmt)
+            continue
+
+        key = (queue_table.owner, queue_table.name)
+        if stmt.object_type == TABLE and stmt.name == queue_table.name:
+            result.append(queue_table.to_statement())
+            created.add(key)
+        elif stmt.object_type in KEPT_ON_AQ_OBJECTS:
+            result.append(stmt)
+        else:
+            if not made_by_aq(stmt, aq_names(queue_table)):
+                # a trigger, an index, ... of the user's own: DDL on the AQ objects can't run outside an import
+                logger.warning(f'{stmt.describe()}: on queue table {queue_table.name}, not created by DBMS_AQADM: dropped')
+            dropped[key] += 1
+            logger.debug(f'{stmt.describe()}: dropped, part of queue table {queue_table.name}')
+
+    for queue_table in queue_tables:
+        key = (queue_table.owner, queue_table.name)
+        if key not in created:
+            raise ValueError(f'queue table {queue_table.owner}.{queue_table.name}: no CREATE TABLE in the stream')
+        logger.info(f'queue table {queue_table.owner}.{queue_table.name}: created with DBMS_AQADM '
+                    f'({len(queue_table.queues)} queues, {len(queue_table.subscribers)} subscribers), '
+                    f'{dropped[key]} statements of its import dropped')
+    return result
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -360,13 +493,15 @@ def known_grantees(statements: list[DDLStatement], oracle_maintained: set[str]) 
     return grantees
 
 
-def postprocess(statements: list[DDLStatement], oracle_maintained: set[str]) -> list[DDLStatement]:
+def postprocess(statements: list[DDLStatement], oracle_maintained: set[str],
+                queue_tables: list[QueueTable] | None = None) -> list[DDLStatement]:
     statements = drop_object_types(statements, {PROCACT_SYSTEM, PASSWORD_HISTORY})
     statements = users_without_password(statements)
     statements = jobs_disabled(statements)
     statements = db_links_commented(statements)
     statements = default_roles_all(statements)
     statements = interval_partitions_dropped(statements)
+    statements = queue_tables_created(statements, queue_tables or [])
     statements = sqlplus_terminators(statements)
     statements = grants_to_known_grantees(statements, known_grantees(statements, oracle_maintained))
     check_no_password_hashes(statements)

@@ -4,7 +4,7 @@ from collections.abc import Iterator
 
 from oracledb import Connection, DbObject
 
-from dbmd.ora.exporter.sql import ExporterSQL
+from dbmd.ora.exporter.sql import ExporterSQL, clob_as_str
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +164,34 @@ class BaselineSQL(ExporterSQL):
     select role from dba_roles where oracle_maintained = 'Y'
     '''
 
+    # Queue tables (AQ) of the schemas, with what DBMS_AQADM needs to create them again: SCHEMA_EXPORT
+    # writes them as Data Pump imports them, which works only inside an import (see postprocess).
+    select_queue_tables = '''
+    select q.owner, q.queue_table, q.type, q.object_type, q.sort_order, q.recipients, q.message_grouping,
+           q.compatible, q.user_comment, q.secure, t.tablespace_name
+      from dba_queue_tables q
+      left join dba_tables t on t.owner = q.owner and t.table_name = q.queue_table
+     where q.owner in (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$')))
+     order by q.owner, q.queue_table
+    '''
+
+    # dba_queues pads the enabled flags ('  YES  '): trimmed here
+    select_queues = '''
+    select owner, queue_table, name, queue_type, max_retries, retry_delay, trim(retention), user_comment,
+           trim(enqueue_enabled), trim(dequeue_enabled), sharded
+      from dba_queues
+     where owner in (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$')))
+     order by owner, queue_table, name
+    '''
+
+    select_queue_subscribers = '''
+    select owner, queue_table, queue_name, consumer_name, address, protocol, transformation, rule,
+           delivery_mode, queue_to_queue
+      from dba_queue_subscribers
+     where owner in (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$')))
+     order by owner, queue_table, queue_name, consumer_name
+    '''
+
     close_schema_export = '''
     begin
       dbms_metadata.close(:handle);
@@ -226,6 +254,21 @@ def get_oracle_maintained(conn: Connection) -> set[str]:
     with conn.cursor() as cur:
         BaselineSQL.select_oracle_maintained.execute(cur, {})
         return {name for (name,) in cur.fetchall()}
+
+
+def get_queue_tables(conn: Connection, schemas: list[str]) -> tuple[list[tuple], list[tuple], list[tuple]]:
+    """(queue table rows, queue rows, subscriber rows), column order as in the queries."""
+    with conn.cursor() as cur:
+        # dba_queue_subscribers.rule is a CLOB
+        cur.outputtypehandler = clob_as_str
+        binds = {'schemas': json.dumps(schemas)}
+        BaselineSQL.select_queue_tables.execute(cur, binds)
+        queue_tables = cur.fetchall()
+        BaselineSQL.select_queues.execute(cur, binds)
+        queues = cur.fetchall()
+        BaselineSQL.select_queue_subscribers.execute(cur, binds)
+        subscribers = cur.fetchall()
+        return queue_tables, queues, subscribers
 
 
 def schema_expr(schemas: list[str]) -> str:
