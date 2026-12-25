@@ -154,6 +154,158 @@ def grants_to_known_grantees(statements: list[DDLStatement], grantees: set[str])
     return kept
 
 
+# Interval partitioned tables, as Data Pump imports them (EXPORT transform): PARTITION BY RANGE (...)
+# INTERVAL (...) TRANSITION ("X") (...every partition...). TRANSITION is import only (ORA-00922 in a
+# plain CREATE TABLE), and the partitions after X are the ones the database created for the rows
+# (SYS_P...): created again when rows arrive. The LOCAL indexes list the partitions up to X only.
+TRANSITION = re.compile(r'(?<!")\s*\bTRANSITION\s*\(\s*"([^"]+)"\s*\)', re.IGNORECASE)
+PARTITION_NAME = re.compile(r'\s*PARTITION\s+"([^"]+)"', re.IGNORECASE)
+TABLE = 'TABLE'
+
+
+def closing_paren(text: str, open_at: int) -> int:
+    """Index of the ')' matching the '(' at open_at; quoted text is skipped."""
+
+    depth = 0
+    quote = None
+    for i in range(open_at, len(text)):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+    raise ValueError(f'no closing parenthesis for the one at {open_at}')
+
+
+def split_top_level(body: str) -> list[str]:
+    """Splits on the commas outside quotes and nested parentheses (subpartition lists, values)."""
+
+    parts = []
+    depth = 0
+    quote = None
+    start = 0
+    for i, ch in enumerate(body):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        elif ch == ',' and depth == 0:
+            parts.append(body[start:i])
+            start = i + 1
+    parts.append(body[start:])
+    return parts
+
+
+def partition_list(ddl: str, start: int) -> tuple[int, int]:
+    """(open, close) of the partition list: the first top-level parenthesis after start whose content
+    starts with PARTITION "...". Skips what can come before it: STORE IN (...), SUBPARTITION BY ... (...),
+    SUBPARTITION TEMPLATE (...)."""
+
+    quote = None
+    i = start
+    while i < len(ddl):
+        ch = ddl[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == '(':
+            close_at = closing_paren(ddl, i)
+            if PARTITION_NAME.match(ddl, i + 1):
+                return i, close_at
+            i = close_at
+        i += 1
+    raise ValueError('no partition list after TRANSITION')
+
+
+def without_interval_partitions(ddl: str) -> tuple[str, str, list[str], list[str]] | None:
+    """(new ddl, transition partition, partitions kept, partitions dropped) for a TRANSITION table, else None."""
+
+    match = TRANSITION.search(ddl)
+    if not match:
+        return None
+    transition = match.group(1)
+    ddl = ddl[:match.start()] + ' ' + ddl[match.end():]
+
+    open_at, close_at = partition_list(ddl, match.start())
+    entries = split_top_level(ddl[open_at + 1:close_at])
+
+    names = []
+    for entry in entries:
+        name = PARTITION_NAME.match(entry)
+        if not name:
+            raise ValueError(f'not a partition in the list after TRANSITION ("{transition}"): {entry.strip()[:80]}')
+        names.append(name.group(1))
+    if transition not in names:
+        raise ValueError(f'transition partition {transition} not in the partition list')
+
+    keep = names.index(transition) + 1
+    ddl = ddl[:open_at + 1] + ','.join(entries[:keep]).rstrip() + ' ' + ddl[close_at:]
+    return ddl, transition, names[:keep], names[keep:]
+
+
+# a partition named in a statement: LOCAL (PARTITION "X"), MODIFY PARTITION "X", a reference partitioned child's list
+PARTITION_REFERENCE = re.compile(r'\bPARTITION\s+"([^"]+)"', re.IGNORECASE)
+# names the database gives the partitions it creates
+SYSTEM_PARTITION = re.compile(r'^SYS_P\d+$')
+
+
+def interval_partitions_dropped(statements: list[DDLStatement]) -> list[DDLStatement]:
+    """Interval partitioned tables without TRANSITION and without the partitions created after it.
+
+    Fails the export when a table's partition list can't be read, or when another statement names a
+    dropped partition (a LOCAL index, a reference partitioned child, a partition level ALTER): it
+    would fail the install. A dropped partition with a name of its own (renamed after the database
+    created it) is warned about: the database creates it again under a system name.
+    """
+
+    result = []
+    # dropped partition -> its table, for the check below
+    dropped: dict[str, str] = {}
+    fixed_tables = set()
+    for stmt in statements:
+        if stmt.object_type == TABLE:
+            try:
+                fixed = without_interval_partitions(stmt.ddl)
+            except ValueError as e:
+                raise ValueError(f'{stmt.describe()}: {e}') from e
+            if fixed:
+                ddl, transition, kept, removed = fixed
+                stmt = stmt.model_copy(update={'ddl': ddl})
+                fixed_tables.add(id(stmt))
+                logger.info(f'{stmt.describe()}: transition {transition}, kept {len(kept)} of '
+                            f'{len(kept) + len(removed)} partitions')
+                named = [name for name in removed if not SYSTEM_PARTITION.match(name)]
+                if named:
+                    logger.warning(f'{stmt.describe()}: interval partitions with their own names dropped: '
+                                   f'{", ".join(named)}')
+                for name in removed:
+                    dropped[name] = stmt.describe()
+        result.append(stmt)
+
+    if dropped:
+        for stmt in result:
+            if id(stmt) in fixed_tables:
+                continue
+            for name in PARTITION_REFERENCE.findall(stmt.ddl):
+                if name in dropped:
+                    raise ValueError(f'{stmt.describe()}: names partition {name}, dropped from {dropped[name]}')
+    return result
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -178,6 +330,7 @@ def postprocess(statements: list[DDLStatement], oracle_maintained: set[str]) -> 
     statements = jobs_disabled(statements)
     statements = db_links_commented(statements)
     statements = default_roles_all(statements)
+    statements = interval_partitions_dropped(statements)
     statements = grants_to_known_grantees(statements, known_grantees(statements, oracle_maintained))
     check_no_password_hashes(statements)
     return statements
