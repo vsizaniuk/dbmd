@@ -7,6 +7,7 @@ instead of writing a hash.
 
 import logging
 import re
+from collections import Counter
 
 from .serializer import DDLStatement
 
@@ -22,6 +23,18 @@ USER = 'USER'
 PROCOBJ = 'PROCOBJ'
 DB_LINK = 'DB_LINK'
 DEFAULT_ROLE = 'DEFAULT_ROLE'
+ROLE = 'ROLE'
+PUBLIC = 'PUBLIC'
+# grants of the stream: on objects (the users' system grants come as OBJECT_GRANT too), of roles,
+# of system privileges, on users (GRANT INHERIT PRIVILEGES ON USER "A" TO "B")
+GRANT_TYPES = {'OBJECT_GRANT', 'ROLE_GRANT', 'SYSTEM_GRANT', 'ON_USER_GRANT'}
+# one grant per statement, the grantee last: TO "X" or TO PUBLIC, then maybe WITH GRANT / ADMIN / HIERARCHY
+# OPTION (WITH HIERARCHY OPTION WITH GRANT OPTION has two)
+GRANTEE = re.compile(r'\bTO\s+(?:"([^"]+)"|(PUBLIC))(?:\s+WITH\s+\w+\s+OPTION)*\s*;\s*$', re.IGNORECASE)
+# proxy users: ALTER USER "A" GRANT CONNECT THROUGH "B" [WITH ROLE ...] [AUTHENTICATION REQUIRED];
+# the proxy is the one that must exist. THROUGH ENTERPRISE USERS names no database user.
+PROXY = 'PROXY'
+PROXY_USER = re.compile(r'\bGRANT\s+CONNECT\s+THROUGH\s+(?:"([^"]+)"|(ENTERPRISE\s+USERS))', re.IGNORECASE)
 
 PASSWORD_HASH = re.compile(r"IDENTIFIED\s+BY\s+VALUES\s+'[^']*'", re.IGNORECASE)
 NO_AUTHENTICATION = 'NO AUTHENTICATION'
@@ -103,6 +116,44 @@ def default_roles_all(statements: list[DDLStatement]) -> list[DDLStatement]:
     return result
 
 
+def grantee(stmt: DDLStatement) -> str | None:
+    """The user or role a grant (or proxy grant) needs, None when it needs none (THROUGH ENTERPRISE USERS)."""
+
+    if stmt.object_type == PROXY:
+        match = PROXY_USER.search(stmt.ddl)
+        if not match:
+            raise ValueError(f'{stmt.describe()}: proxy user not found in: {stmt.ddl}')
+        return match.group(1)
+
+    match = GRANTEE.search(stmt.ddl)
+    if not match:
+        raise ValueError(f'{stmt.describe()}: grantee not found in: {stmt.ddl}')
+    return match.group(1) or PUBLIC
+
+
+def grants_to_known_grantees(statements: list[DDLStatement], grantees: set[str]) -> list[DDLStatement]:
+    """Drops the grants to users and roles the install doesn't create (their grant would stop it).
+
+    grantees: the ones the target has after the install. A grant whose grantee can't be read fails
+    the export rather than letting an unknown grantee through.
+    """
+
+    kept = []
+    dropped: Counter = Counter()
+    for stmt in statements:
+        if stmt.object_type in GRANT_TYPES or stmt.object_type == PROXY:
+            name = grantee(stmt)
+            if name is not None and name not in grantees:
+                dropped[name] += 1
+                logger.debug(f'{stmt.describe()}: dropped, grantee {name} is not created: {stmt.ddl}')
+                continue
+        kept.append(stmt)
+
+    for name, count in sorted(dropped.items()):
+        logger.warning(f'grants to {name} dropped: {count}, not created by the install')
+    return kept
+
+
 def check_no_password_hashes(statements: list[DDLStatement]):
     """Safety net: a hash in a statement no rule handles fails the export, nothing is written."""
 
@@ -111,11 +162,22 @@ def check_no_password_hashes(statements: list[DDLStatement]):
         raise ValueError(f'password hash left in: {", ".join(leaks)}')
 
 
-def postprocess(statements: list[DDLStatement]) -> list[DDLStatement]:
+def known_grantees(statements: list[DDLStatement], oracle_maintained: set[str]) -> set[str]:
+    """Who exists after the install: the users and roles it creates, PUBLIC, Oracle's own users and roles."""
+
+    grantees = {PUBLIC} | oracle_maintained
+    for stmt in statements:
+        if stmt.object_type in (USER, ROLE):
+            grantees.add(stmt.name)
+    return grantees
+
+
+def postprocess(statements: list[DDLStatement], oracle_maintained: set[str]) -> list[DDLStatement]:
     statements = drop_object_types(statements, {PROCACT_SYSTEM, PASSWORD_HISTORY})
     statements = users_without_password(statements)
     statements = jobs_disabled(statements)
     statements = db_links_commented(statements)
     statements = default_roles_all(statements)
+    statements = grants_to_known_grantees(statements, known_grantees(statements, oracle_maintained))
     check_no_password_hashes(statements)
     return statements

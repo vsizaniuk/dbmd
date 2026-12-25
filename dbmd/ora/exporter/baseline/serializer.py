@@ -195,6 +195,8 @@ class Role(BaseModel):
     package: tuple[str, str] | None = None
     # grants it has on objects outside the exported schemas: not part of the baseline
     outside_grants: int = 0
+    # a common role (C##...) of a CDB: defined in the root, can't be created in a PDB
+    common: bool = False
     # (granted role, with admin option)
     roles: list[tuple[str, bool]] = []
     # (system privilege, with admin option)
@@ -211,11 +213,12 @@ class Role(BaseModel):
             target.setdefault(grantee, []).append((privilege, admin_option == 'YES'))
 
         result = []
-        for name, authentication_type, package_schema, package, outside_grants in roles:
+        for name, authentication_type, package_schema, package, outside_grants, common in roles:
             result.append(cls(name=name,
                               authentication_type=authentication_type,
                               package=(package_schema, package) if package else None,
                               outside_grants=outside_grants,
+                              common=common == 'YES',
                               roles=granted.get(name, []),
                               system_privileges=system.get(name, [])))
         return result

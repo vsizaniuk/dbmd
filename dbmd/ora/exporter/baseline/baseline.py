@@ -86,6 +86,8 @@ class BaselineExporter:
         self.pool = connect()
         # the CLI exits non-zero when this is not empty (see cli.run)
         self.failed: list[str] = []
+        # Oracle's own users and roles on the source, read by fetch: grants to them are kept
+        self.oracle_maintained: set[str] = set()
 
     def fetch(self) -> list[DDLStatement]:
         """The tablespaces the schemas use, the roles they need, then the SCHEMA_EXPORT stream.
@@ -102,6 +104,7 @@ class BaselineExporter:
             role_rows = sql.get_roles(conn, self.schemas)
             role_privileges = sql.get_role_privileges(conn, [row[0] for row in role_rows])
             link_dependencies = sql.get_link_dependencies(conn, self.schemas)
+            self.oracle_maintained = sql.get_oracle_maintained(conn)
             statements = [DDLStatement.from_row(row) for row in sql.fetch_schemas(conn, self.schemas)]
         except Exception:
             self.pool.drop(conn)
@@ -122,6 +125,10 @@ class BaselineExporter:
         if protected:
             # created without its password, the role would be enabled for whoever is granted it
             raise ValueError(f'password protected roles, their password can\'t be exported: {", ".join(protected)}')
+        common = [role.name for role in roles if role.common]
+        if common:
+            # CREATE ROLE C##... fails in a PDB (ORA-65096): they're created in the CDB root, by its DBA
+            raise ValueError(f'common roles, not created by a PDB install: {", ".join(common)}')
         for role in roles:
             for warning in role.warnings():
                 logger.warning(f'role {role.name}: {warning}')
@@ -243,7 +250,7 @@ class BaselineExporter:
             if empty:
                 # a typo, a lowercase name, or no privileges: not a baseline to write
                 raise ValueError(f'nothing fetched for: {", ".join(empty)}')
-            statements = postprocess(statements)
+            statements = postprocess(statements, self.oracle_maintained)
             phases = Phase.split(statements)
             await asyncio.to_thread(self.write, phases)
         except Exception as e:
