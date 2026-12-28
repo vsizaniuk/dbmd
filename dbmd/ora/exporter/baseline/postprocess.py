@@ -179,6 +179,9 @@ def grants_to_known_grantees(statements: list[DDLStatement], grantees: set[str])
 TRANSITION = re.compile(r'(?<!")\s*\bTRANSITION\s*\(\s*"([^"]+)"\s*\)', re.IGNORECASE)
 PARTITION_NAME = re.compile(r'\s*PARTITION\s+"([^"]+)"', re.IGNORECASE)
 TABLE = 'TABLE'
+# the stream's object types are spelled with spaces here (PACKAGE BODY too)
+MATERIALIZED_VIEW = 'MATERIALIZED VIEW'
+MATERIALIZED_VIEW_LOG = 'MATERIALIZED VIEW LOG'
 
 
 def closing_paren(text: str, open_at: int) -> int:
@@ -353,7 +356,7 @@ def about_table(stmt: DDLStatement, schema: str, table: str, indexes: set[str]) 
 # (view text is kept as written: comments can sit between the words)
 _GAP = r'(?:\s|--[^\n]*\n|/\*.*?\*/)+'
 PLSQL_WITH = re.compile(rf'\bAS{_GAP}WITH{_GAP}(?:FUNCTION|PROCEDURE)\b', re.IGNORECASE | re.DOTALL)
-PLSQL_WITH_TYPES = {'VIEW', 'MATERIALIZED_VIEW'}
+PLSQL_WITH_TYPES = {'VIEW', MATERIALIZED_VIEW}
 # the statement's own terminator: '/' on a line by itself, at column 1 (some come indented: '  /')
 LAST_LINE_SLASH = re.compile(r'\n[ \t]*/[ \t]*$')
 # a ';' before that '/': in PL/SQL mode SQL*Plus sends it to the server, which rejects it in a query
@@ -593,8 +596,6 @@ def view_grants_deferred(statements: list[DDLStatement]) -> list[DDLStatement]:
     return result
 
 
-MATERIALIZED_VIEW = 'MATERIALIZED_VIEW'
-MATERIALIZED_VIEW_LOG = 'MATERIALIZED_VIEW_LOG'
 PREBUILT = re.compile(r'\bON\s+PREBUILT\s+TABLE\b', re.IGNORECASE)
 BUILD = re.compile(r'(?<!")\bBUILD\s+(?:IMMEDIATE|DEFERRED)\b', re.IGNORECASE)
 REFRESH_CLAUSE = re.compile(r'(?<!")\b(?:NEVER\s+REFRESH|REFRESH)\b', re.IGNORECASE)
@@ -712,8 +713,9 @@ def known_grantees(statements: list[DDLStatement], oracle_maintained: set[str]) 
 
 def postprocess(statements: list[DDLStatement], schemas: list[str], oracle_maintained: set[str],
                 queue_tables: list[QueueTable] | None = None) -> list[DDLStatement]:
-    statements = other_owners_dropped(statements, schemas)
+    # first: PROCACT_SYSTEM has no schema, other_owners_dropped would warn about it
     statements = drop_object_types(statements, {PROCACT_SYSTEM, PASSWORD_HISTORY})
+    statements = other_owners_dropped(statements, schemas)
     statements = users_without_password(statements)
     statements = jobs_disabled(statements)
     statements = db_links_commented(statements)
