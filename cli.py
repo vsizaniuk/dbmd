@@ -141,8 +141,10 @@ def _parse_schemas(ctx, param, value):
 @click.option('--schemas', default=None, callback=_parse_schemas,
               help='Comma separated schemas, e.g. APP,CORE (defaults to --schema / env var)')
 @click.option('--out', default=None, help='Output dir  [default: ./baseline]')
+@click.option('--instance', default=None,
+              help='Folder under the output dir  [default: <host>_<database> of the source]')
 @click.pass_context
-def baseline(ctx, schemas, out):
+def baseline(ctx, schemas, out, instance):
     if ctx.obj['db'] != 'oracle':
         raise click.UsageError('baseline is Oracle only')
 
@@ -153,7 +155,7 @@ def baseline(ctx, schemas, out):
     if schemas is None:
         schemas = [ctx.obj['schema'] or get_env_or_raise('ORA_SCHEMA')]
 
-    exporter = BaselineExporter(schemas, out or DEFAULT_OUT)
+    exporter = BaselineExporter(schemas, out or DEFAULT_OUT, instance)
     run(exporter, exporter.export())
 
 if __name__ == '__main__':

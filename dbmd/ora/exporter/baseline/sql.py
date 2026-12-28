@@ -67,6 +67,13 @@ class BaselineSQL(ExporterSQL):
     # the DDL creates a tablespace only where missing. Tablespaces are not part of SCHEMA_EXPORT, and their
     # DDL (datafile paths, sizes) is the source's: dbmd writes its own from these attributes.
     # dba_* views: covered by SELECT_CATALOG_ROLE (all_* would show only objects with grants).
+    # What tells the source instance apart (its export folder): databases cloned from one another
+    # share the name, the host differs; con_name differs from db_name in a pluggable database
+    select_instance = '''
+    select sys_context('userenv', 'server_host'), sys_context('userenv', 'db_name'), sys_context('userenv', 'con_name')
+      from dual
+    '''
+
     select_tablespaces = '''
     with schemas as (select name from json_table(:schemas, '$[*]' columns (name varchar2(128) path '$'))),
     used as (
@@ -232,6 +239,14 @@ def _to_row(ddl: DbObject) -> tuple[str, list[tuple[str, str]]]:
         items = [(item.ITEM, item.VALUE) for item in ddl.PARSEDITEMS.aslist()]
 
     return text, items
+
+
+def get_instance(conn: Connection) -> tuple[str, str, str]:
+    """(server host, database name, container name)"""
+
+    with conn.cursor() as cur:
+        BaselineSQL.select_instance.execute(cur)
+        return cur.fetchone()
 
 
 def get_tablespaces(conn: Connection, schemas: list[str]) -> list[tuple]:

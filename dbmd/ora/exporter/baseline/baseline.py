@@ -14,6 +14,8 @@ from .serializer import DDLStatement, DATABASE_DIR, QueueTable, ReceivedGrant, R
 logger = logging.getLogger(__name__)
 
 DEFAULT_OUT = os.path.join('.', 'baseline')
+# characters kept in an instance folder name, the rest become '_'
+UNSAFE_IN_NAME = re.compile(r'[^A-Za-z0-9_.-]+')
 INSTALL_FILE = 'install.sql'
 # files this exporter writes into a schema dir: only these are removed before a new run
 # (numbered from 001; past 999 the number gets a 4th digit)
@@ -72,17 +74,20 @@ class Phase:
 class BaselineExporter:
     """Install scripts for the schemas, from one DBMS_METADATA SCHEMA_EXPORT handle.
 
-    Output (out defaults to ./baseline):
-      <out>/<SCHEMA>/<NNN>_<object type>.sql   one file per schema per phase
-      <out>/install.sql                        runs them in Oracle's order
+    Output (out defaults to ./baseline), one folder per source instance:
+      <out>/<instance>/<SCHEMA>/<NNN>_<object type>.sql   one file per schema per phase
+      <out>/<instance>/install.sql                        runs them in Oracle's order
+    instance: given, or <host>_<database>[_<container>] of the source (see instance_name).
     Everything is fetched before anything is written: a failed fetch leaves the previous output as it is.
     """
 
-    def __init__(self, schemas: list[str], out: str = DEFAULT_OUT):
+    def __init__(self, schemas: list[str], out: str = DEFAULT_OUT, instance: str | None = None):
         if not schemas:
             raise ValueError('no schemas given')
         self.schemas = schemas
         self.out = out
+        # the folder under out; read from the source by fetch when not given
+        self.instance = self.folder_name(instance) if instance is not None else None
         self.pool = connect()
         # the CLI exits non-zero when this is not empty (see cli.run)
         self.failed: list[str] = []
@@ -102,6 +107,8 @@ class BaselineExporter:
 
         conn = self.pool.acquire()
         try:
+            if self.instance is None:
+                self.instance = self.instance_name(*sql.get_instance(conn))
             tablespaces = [Tablespace.from_row(row) for row in sql.get_tablespaces(conn, self.schemas)]
             role_rows = sql.get_roles(conn, self.schemas)
             role_privileges = sql.get_role_privileges(conn, [row[0] for row in role_rows])
@@ -231,15 +238,40 @@ class BaselineExporter:
         if unknown:
             raise ValueError(f'phases of schemas not exported: {", ".join(unknown)}')
 
+    @staticmethod
+    def folder_name(name: str) -> str:
+        """name as one folder right under out: no separators, never out itself or its parent."""
+
+        folder = UNSAFE_IN_NAME.sub('_', name.strip())
+        if folder in ('', '.', '..'):
+            raise ValueError(f'not usable as the instance folder: "{name}", pass --instance')
+        return folder
+
+    @classmethod
+    def instance_name(cls, host: str | None, db_name: str | None, con_name: str | None) -> str:
+        """<host>_<database>, plus _<container> when it differs (a pluggable database).
+        On RAC or after a Data Guard switchover the host is the node that served the session:
+        pass --instance there to keep one folder per database."""
+
+        parts = [host, db_name]
+        if con_name and con_name != db_name:
+            parts.append(con_name)
+        return cls.folder_name('_'.join(part for part in parts if part))
+
+    @property
+    def target(self) -> str:
+        """The folder written: out/instance (instance set by fetch, if not given)."""
+        return os.path.join(self.out, self.instance)
+
     def clear(self, schema_dirs: set[str]):
         """Removes what a previous run wrote: install.sql and the phase files, nothing else."""
 
-        install = os.path.join(self.out, INSTALL_FILE)
+        install = os.path.join(self.target, INSTALL_FILE)
         if os.path.isfile(install):
             os.remove(install)
 
         for schema in schema_dirs:
-            path = os.path.join(self.out, schema)
+            path = os.path.join(self.target, schema)
             if not os.path.isdir(path):
                 continue
             for name in os.listdir(path):
@@ -287,12 +319,12 @@ class BaselineExporter:
         self.clear(schema_dirs)
 
         for phase in phases:
-            os.makedirs(os.path.join(self.out, phase.schema), exist_ok=True)
-            with open(os.path.join(self.out, phase.path()), 'w', encoding='utf-8', newline='\n') as f:
+            os.makedirs(os.path.join(self.target, phase.schema), exist_ok=True)
+            with open(os.path.join(self.target, phase.path()), 'w', encoding='utf-8', newline='\n') as f:
                 f.write(phase.render())
 
-        os.makedirs(self.out, exist_ok=True)
-        with open(os.path.join(self.out, INSTALL_FILE), 'w', encoding='utf-8', newline='\n') as f:
+        os.makedirs(self.target, exist_ok=True)
+        with open(os.path.join(self.target, INSTALL_FILE), 'w', encoding='utf-8', newline='\n') as f:
             f.write(self.render_install(phases))
 
     async def export(self):
@@ -315,4 +347,4 @@ class BaselineExporter:
             return
 
         logger.info(f'Baseline export complete: {len(statements)} statements, {len(phases)} phases, '
-                    f'written to {self.out}')
+                    f'written to {self.target}')
